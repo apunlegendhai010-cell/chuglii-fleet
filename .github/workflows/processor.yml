@@ -152,6 +152,12 @@ jobs:
           MEWPOCKET_BASE_URL: ${{ secrets.MEWPOCKET_BASE_URL || 'https://mew-pocket.de5.net' }}
           MEWPOCKET_USERHASH: ${{ secrets.MEWPOCKET_USERHASH }}
           MEWPOCKET_TOKEN: ${{ secrets.MEWPOCKET_TOKEN }}
+          # Albums for the files this node uploads. The PROCESSOR is what uploads
+          # thumbnails/sprites/previews, so without MEWPOCKET_ALBUM_IMAGE every
+          # MewPocket image landed ungrouped (2026-12-19: three thumbnails in the
+          # account, none in the album).
+          MEWPOCKET_ALBUM_VIDEO: ${{ secrets.MEWPOCKET_ALBUM_VIDEO || 'wtle11' }}
+          MEWPOCKET_ALBUM_IMAGE: ${{ secrets.MEWPOCKET_ALBUM_IMAGE || 'hn57i2' }}
           # PeeStream is an upload-only cold-copy master (never deletes).
           PEESTREAM_API_KEY: ${{ secrets.PEESTREAM_API_KEY }}
           # Stream Origin: upload-only cold-copy master (kept forever, original quality).
