@@ -390,32 +390,37 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 
 func heartbeatLoop(ctx context.Context, client *database.Client, cfg *Config) {
 	host, _ := os.Hostname()
-	first := true
+	registered := false
 	for {
-		if first {
+		if !registered {
 			// Register (or refresh) the node row with role='processor' so the
 			// assignment controller never treats this node as a recorder.
+			// NOTE: status='draining' on purpose — the DB fair-share claim
+			// functions treat status='online' nodes as channel-eligible, and a
+			// processor must never receive channel assignments. The controller
+			// already skips role='processor' nodes, and draining keeps the
+			// DB claim/redirect trigger from ever picking a processor.
 			row := &database.Node{
 				NodeID:          cfg.NodeID,
 				Hostname:        host,
 				InstanceLabel:   os.Getenv("INSTANCE_LABEL"),
 				SoftwareVersion: "processor",
-				Status:          "online",
+				Status:          "draining",
 				CurrentLoad:     0,
 				Role:            "processor",
 			}
 			if err := client.UpsertNode(row); err != nil {
-				cfg.Logger.Warn("[%s] register: %v", cfg.NodeID, err)
+				cfg.Logger.Warn("[%s] register (will retry): %v", cfg.NodeID, err)
+			} else {
+				registered = true
 			}
-			first = false
 		}
 		// HeartbeatNode writes last_heartbeat=now(); UpsertNode alone does not
 		// (its JSON omits the empty timestamp), which left the row stale.
-		if err := client.HeartbeatNode(cfg.NodeID, int(activeJobCount.Load())); err != nil {
-			cfg.Logger.Warn("[%s] heartbeat: %v", cfg.NodeID, err)
-		}
-		if err := client.EnsureNodeOnline(cfg.NodeID); err != nil {
-			cfg.Logger.Warn("[%s] ensure online: %v", cfg.NodeID, err)
+		if registered {
+			if err := client.HeartbeatNode(cfg.NodeID, int(activeJobCount.Load())); err != nil {
+				cfg.Logger.Warn("[%s] heartbeat: %v", cfg.NodeID, err)
+			}
 		}
 		if !sleepCtx(ctx, time.Minute) {
 			return
