@@ -156,6 +156,8 @@ infra/supabase/.cf_push_last
 infra/supabase/state-ts
 infra/supabase/db-config-snapshot/
 infra/supabase/.env.*
+!infra/supabase/.env.example
+!infra/supabase/volumes/functions/**/*.ts
 
 # Scraper runtime state
 scraper/.cache/
