@@ -2279,3 +2279,40 @@ func LoadGoFileAccount() string {
 	}
 	return st.Token
 }
+
+// ─── MewPocket album pointers ────────────────────────────────────────────────
+//
+// MewPocket caps an album at 500 files. When the configured album is full the
+// uploader creates a fresh one and publishes its short id here so every node
+// switches to it on the next upload (the env value stays as the default).
+
+func mewPocketAlbumKey(kind string) string {
+	if kind == "video" {
+		return "archive:mewpocket_album_video"
+	}
+	return "archive:mewpocket_album_image"
+}
+
+// PublishMewPocketAlbum stores the active album short id for kind ("image"/"video").
+func PublishMewPocketAlbum(kind, short string) error {
+	client := GetDBClient()
+	if client == nil {
+		return fmt.Errorf("Supabase not configured")
+	}
+	return client.SaveSetting(mewPocketAlbumKey(kind), map[string]string{"short": short})
+}
+
+// LoadMewPocketAlbum returns the published album short id for kind, or "".
+func LoadMewPocketAlbum(kind string) string {
+	client := GetDBClient()
+	if client == nil {
+		return ""
+	}
+	var st struct {
+		Short string `json:"short"`
+	}
+	if err := client.GetSetting(mewPocketAlbumKey(kind), &st); err != nil {
+		return ""
+	}
+	return st.Short
+}

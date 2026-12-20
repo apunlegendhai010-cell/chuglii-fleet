@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/teacat/chaturbate-dvr/server"
 )
 
 // MewPocket — the self-hosted file host (mew-pocket.de5.net) used as the second
@@ -166,7 +168,18 @@ func (u *MewPocketUploader) UploadWithProgress(filePath string, progress Progres
 			// itself already succeeded and the link is what the journal needs.
 			if album := u.albumFor(filePath); album != "" {
 				if aerr := u.addToAlbum(album, link); aerr != nil {
-					logMewPocketAlbumFailure(aerr)
+					if strings.Contains(aerr.Error(), "limited to 500 files") {
+						// The album is full (hub cap: 500 files). Rotate: create a
+						// fresh album seeded with this file and publish it so every
+						// node groups into it from now on.
+						if rotated, rerr := u.rotateAlbum(filePath, album, link); rerr != nil {
+							logMewPocketAlbumFailure(fmt.Errorf("%w (rotation failed: %v)", aerr, rerr))
+						} else {
+							log.Printf("mewpocket: album %s is full — rotated to %s", album, rotated)
+						}
+					} else {
+						logMewPocketAlbumFailure(aerr)
+					}
 				}
 			}
 			return link, nil
@@ -575,11 +588,28 @@ func (u *MewPocketUploader) postJSON(ctx context.Context, path string, body any,
 // images (thumbnails/sprites/previews) are kept apart so the operator can find
 // and prune either class without touching the other.
 func (u *MewPocketUploader) albumFor(filePath string) string {
+	kind := mewPocketAlbumKind(filePath)
+	if kind == "" {
+		return ""
+	}
+	// A rotated album (the previous one hit the 500-file cap) is published
+	// fleet-wide in app_settings and wins over the env default.
+	if rotated := server.LoadMewPocketAlbum(kind); rotated != "" {
+		return rotated
+	}
+	if kind == "video" {
+		return strings.TrimSpace(os.Getenv("MEWPOCKET_ALBUM_VIDEO"))
+	}
+	return strings.TrimSpace(os.Getenv("MEWPOCKET_ALBUM_IMAGE"))
+}
+
+// mewPocketAlbumKind maps an extension to the album kind ("video"/"image").
+func mewPocketAlbumKind(filePath string) string {
 	switch strings.ToLower(filepath.Ext(filePath)) {
 	case ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v":
-		return strings.TrimSpace(os.Getenv("MEWPOCKET_ALBUM_VIDEO"))
+		return "video"
 	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif":
-		return strings.TrimSpace(os.Getenv("MEWPOCKET_ALBUM_IMAGE"))
+		return "image"
 	}
 	return ""
 }
@@ -815,4 +845,100 @@ func DeleteMasterFile(link string) error {
 // promoted to Uploadg before its transfer copy is deleted.
 func UploadgTokenConfigured() bool {
 	return strings.TrimSpace(os.Getenv("UPLOADG_TOKEN")) != ""
+}
+
+// rotateAlbum creates a new album seeded with the given file (MewPocket's
+// createalbum needs at least one file) and publishes its short id fleet-wide.
+// Title: the old album's title plus a date stamp, read from the public album API.
+func (u *MewPocketUploader) rotateAlbum(filePath, oldShort, fileURL string) (string, error) {
+	name := mewPocketNameFromURL(fileURL)
+	if name == "" {
+		return "", fmt.Errorf("mewpocket rotate: no file name")
+	}
+	title := "chuglii " + mewPocketAlbumKind(filePath) + "s"
+	if oldTitle := u.albumTitle(oldShort); oldTitle != "" {
+		title = oldTitle
+	}
+	title = fmt.Sprintf("%s %s", title, time.Now().UTC().Format("2006-01-02"))
+
+	desc := "Thumbnails, sprites and previews for the chuglii fleet"
+	if mewPocketAlbumKind(filePath) == "video" {
+		desc = "Masters archived by the chuglii recording fleet"
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("reqtype", "createalbum")
+	_ = mw.WriteField("userhash", u.userHash)
+	_ = mw.WriteField("files", name)
+	_ = mw.WriteField("title", title)
+	_ = mw.WriteField("description", desc)
+	if err := mw.Close(); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.base+mewPocketUploadPath, &body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if u.token != "" {
+		req.Header.Set("Authorization", "Bearer "+u.token)
+	}
+	resp, err := u.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("mewpocket rotate: %w", err)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, mewPocketMaxFieldLen))
+	resp.Body.Close()
+	text := strings.TrimSpace(string(raw))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("mewpocket rotate: status %d: %s", resp.StatusCode, text)
+	}
+	short := ""
+	if i := strings.LastIndex(text, "/a/"); i >= 0 {
+		short = strings.Trim(strings.TrimSpace(text[i+3:]), "/")
+		if j := strings.IndexAny(short, "/?#"); j >= 0 {
+			short = short[:j]
+		}
+	}
+	if short == "" {
+		return "", fmt.Errorf("mewpocket rotate: no album short in %q", text)
+	}
+	kind := mewPocketAlbumKind(filePath)
+	if err := server.PublishMewPocketAlbum(kind, short); err != nil {
+		return short, fmt.Errorf("mewpocket rotate: created %s but could not publish it: %w", short, err)
+	}
+	return short, nil
+}
+
+// albumTitle reads the public title of an album (best effort, "" on failure).
+func (u *MewPocketUploader) albumTitle(short string) string {
+	if short == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.base+"/api/albums/"+short, nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := u.client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return ""
+	}
+	var out struct {
+		Album struct {
+			Title string `json:"title"`
+		} `json:"album"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&out); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out.Album.Title)
 }

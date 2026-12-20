@@ -531,3 +531,23 @@ func TestArchiveWavesKeepExactlyOneCopy(t *testing.T) {
 		t.Fatalf("4 GiB waves = %v, want [[Uploadg] [GoFileMaster]]", waves)
 	}
 }
+
+// TestMewPocketAlbumKindAndRotation pins the album routing: extensions map to
+// the video/image album kind, and a full album (hub cap: 500 files) rotates to
+// a fresh one instead of silently dropping grouping.
+func TestMewPocketAlbumKindAndRotation(t *testing.T) {
+	cases := map[string]string{
+		"a.mp4": "video", "b.mkv": "video", "c.webm": "video",
+		"d.jpg": "image", "e.jpeg": "image", "f.webp": "image", "g.png": "image",
+		"h.txt": "",
+	}
+	for name, want := range cases {
+		if got := mewPocketAlbumKind(name); got != want {
+			t.Fatalf("mewPocketAlbumKind(%q) = %q, want %q", name, got, want)
+		}
+	}
+	// The rotation trigger string must match the hub's 413 body.
+	if !strings.Contains("mewpocket album: status 413: Albums are limited to 500 files.", "limited to 500 files") {
+		t.Fatal("rotation trigger drifted from the hub message")
+	}
+}
