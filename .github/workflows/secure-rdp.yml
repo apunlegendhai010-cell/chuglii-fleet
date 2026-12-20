@@ -10,6 +10,10 @@ on:
         description: 'Source of the trigger'
         required: false
         default: ''
+      nodes:
+        description: 'Optional JSON array of recorder node IDs (e.g. ["node-1","node-2"]); default vars.RECORDER_NODES'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -54,11 +58,43 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 jobs:
+  # Resolve the recorder matrix once. ONE repo runs the whole recording fleet:
+  # repo variable RECORDER_NODES = ["node-1","node-2","node-3","node-4","node-5"]
+  # (or pass `nodes` to dispatch only some). Every matrix job is one recorder
+  # with its own NODE_ID, its own runner and its own session clock (the stagger
+  # is derived from NODE_ID inside the app).
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      nodes: ${{ steps.cfg.outputs.nodes }}
+    steps:
+      - id: cfg
+        shell: pwsh
+        env:
+          INPUT_NODES: ${{ inputs.nodes }}
+          VAR_NODES: ${{ vars.RECORDER_NODES }}
+          FALLBACK_NODES: '["node-1","node-2","node-3","node-4","node-5"]'
+        run: |
+          $raw = $env:INPUT_NODES
+          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = $env:VAR_NODES }
+          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = $env:FALLBACK_NODES }
+          $parsed = $raw | ConvertFrom-Json
+          if ($parsed -is [System.Array]) { $arr = @($parsed | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' }) }
+          else { $arr = @("$parsed".Trim()) }
+          if ($arr.Count -eq 0) { $arr = @('node-1') }
+          $json = ($arr | ConvertTo-Json -Compress)
+          if ($arr.Count -eq 1 -and -not $json.StartsWith('[')) { $json = "[$json]" }
+          "nodes=$json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Matrix recorder nodes=$json"
+
   rdp:
+    needs: prepare
     runs-on: windows-latest
-    # node-6 is the dedicated processing node (never records). Its repo carries
-    # the same codebase, so this job is skipped there by NODE_ID var.
-    if: ${{ vars.NODE_ID != 'node-6' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        node: ${{ fromJson(needs.prepare.outputs.nodes) }}
     # Backstop, deliberately UNDER GitHub's 360-minute job cap: when the platform
     # cap is hit the runner is reclaimed mid-step, which skips every
     # `if: always()` step AND loses the job log (BlobNotFound), leaving a dead
@@ -69,7 +105,7 @@ jobs:
       MINI_ENV: ${{ secrets.MINI_ENV }}
       TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
       CHANNEL_POOL_MODE: ${{ vars.CHANNEL_POOL_MODE || secrets.CHANNEL_POOL_MODE }}
-      NODE_ID: ${{ vars.NODE_ID || secrets.NODE_ID }}
+      NODE_ID: ${{ matrix.node }}
       SESSION_DURATION: ${{ secrets.SESSION_DURATION }}
       # Never force-stop channels before the session duration elapses, even if
       # the upload backlog can't finish before the run deadline.  Disables the
@@ -291,7 +327,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
-          name: dvr-log
+          name: dvr-log-${{ matrix.node }}
           path: |
             ${{ env.REPO_DIR }}\dvr-output.log
             ${{ env.REPO_DIR }}\dvr-err.log
