@@ -1582,6 +1582,9 @@ jobs:
           done
           if [ "$POOLER_READY" -eq 0 ]; then
             echo "    supavisor not healthy after 60s  Docker restart policy will recover it"
+            echo "=== SUPAVISOR LOGS (diagnostic) ==="
+            docker compose logs --tail=60 supavisor 2>&1 | sed 's/^/    /' || true
+            echo "=== END SUPAVISOR LOGS ==="
           fi
 
           ERR=$(cat "$STATUS_FILE")

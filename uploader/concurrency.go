@@ -29,7 +29,7 @@ const (
 	defaultUploadgConcurrency = 2
 	// defaultMewPocketConcurrency caps parallel uploads per node to our own
 	// MewPocket hub so 5 recorders + node-6 cannot overwhelm it simultaneously.
-	defaultMewPocketConcurrency = 6
+	defaultMewPocketConcurrency    = 6
 	defaultGoFileMasterConcurrency = 4
 )
 
@@ -68,7 +68,7 @@ var (
 		"DoodStream": make(chan struct{}, scaledCap(defaultHostConcurrency)),
 		"Upload18":   make(chan struct{}, scaledCap(defaultHostConcurrency)),
 		"Dropload":   make(chan struct{}, scaledCap(defaultHostConcurrency)),
-		"FileHost":   make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"FileHost":   make(chan struct{}, 1),
 		"AnonMP4":    make(chan struct{}, scaledCap(defaultHostConcurrency)),
 		"VikingFile": make(chan struct{}, scaledCap(defaultHostConcurrency)),
 		"AsiaStream": make(chan struct{}, scaledCap(5)),

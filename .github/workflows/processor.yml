@@ -139,7 +139,7 @@ jobs:
         run: ./.github/scripts/processor/install-ffmpeg.ps1
 
       - name: 'Cache · save FFmpeg'
-        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true' && matrix.node == needs.prepare.outputs.leader
         uses: actions/cache/save@v6
         with:
           path: C:/ffmpeg-bin
@@ -165,23 +165,6 @@ jobs:
         with:
           path: .gocache
           key: go-build-${{ runner.os }}-${{ hashFiles('go.sum', '**/*.go') }}
-
-      # ── master cache (survives sessions) ─────────────────────────────────
-      # D:/videos is an ephemeral runner disk, so a retry after a session
-      # boundary used to re-download a multi-GB master from Uploadg — and
-      # Uploadg enforces a DAILY API download limit that the fleet exhausts
-      # every day (429 pat_download_limit_exceeded, 2026-12-18 08:12Z). Keeping
-      # the verified masters (and their .part resumes) across sessions removes
-      # that repeat cost. Rolling key: cache entries are immutable, so each run
-      # writes a new entry and restore-keys picks the newest.
-      - name: 'Cache · master archive'
-        uses: actions/cache/restore@v6
-        with:
-          path: D:/videos/cache
-          key: processor-masters-${{ runner.os }}-${{ matrix.node }}-${{ github.run_id }}
-          restore-keys: |
-            processor-masters-${{ runner.os }}-${{ matrix.node }}-
-            processor-masters-${{ runner.os }}-
 
       # ── run ──────────────────────────────────────────────────────────────
       # Fleet startup: Supabase boots concurrently inside this same fleet run.
@@ -271,20 +254,6 @@ jobs:
           PROCESSOR_LOUDNORM: 'false'
           PROCESSOR_TRANSCODE_CONCURRENCY: '1'
         run: ./.github/scripts/processor/run.ps1
-
-      # Persist the masters this session downloaded for the next one. Never
-      # fatal: a cache that cannot be saved must not fail a working session.
-      # Keyed per matrix.node so sibling shards never collide on github.run_id.
-      - name: 'Cache · save master archive'
-        if: always()
-        continue-on-error: true
-        # Bounded: a multi-GB cache upload used to stall the run (and the next
-        # session queued behind it) for many minutes after the session ended.
-        timeout-minutes: 8
-        uses: actions/cache/save@v6
-        with:
-          path: D:/videos/cache
-          key: processor-masters-${{ runner.os }}-${{ matrix.node }}-${{ github.run_id }}
 
       # ── summary ──────────────────────────────────────────────────────────
       - name: 'Summary · session report'

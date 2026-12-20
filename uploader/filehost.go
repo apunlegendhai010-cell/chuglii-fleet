@@ -286,9 +286,21 @@ func (u *FileHostUploader) UploadWithProgress(filePath string, progress Progress
 		key := u.keys.current()
 
 		if useChunked {
-			downloadLink, err := u.uploadChunked(filePath, fi, key, progress)
-			if err == nil {
-				return downloadLink, nil
+			var downloadLink string
+			var err error
+			for chunkAttempt := 1; chunkAttempt <= 3; chunkAttempt++ {
+				if chunkAttempt > 1 {
+					time.Sleep(30 * time.Second)
+				}
+				downloadLink, err = u.uploadChunked(filePath, fi, key, progress)
+				if err == nil {
+					return downloadLink, nil
+				}
+				if isFileHostProcessingError(err) && chunkAttempt < 3 {
+					lastErr = fmt.Errorf("chunked upload: %w", err)
+					continue
+				}
+				break
 			}
 			lastErr = fmt.Errorf("chunked upload: %w", err)
 			// Per-file constraints come first: a 413 must never be mistaken for
