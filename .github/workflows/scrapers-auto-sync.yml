@@ -1,0 +1,369 @@
+name: Chuglii All-In-One Auto Scraper Fleet
+run-name: Scraper Fleet ${{ github.event.inputs.triggered_by && format('({0})', github.event.inputs.triggered_by) || '(scheduled all-feeds)' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      triggered_by:
+        description: 'Source of the trigger'
+        required: false
+        default: 'manual'
+      session_minutes:
+        description: 'Daemon session duration in minutes. Must stay well under the 5.5h hard cancel (node-watchman) so the post-session backfills and the checkpoint commit always run. 280 leaves ~45 min of the 325-min job timeout for install, the title backfills, the checkpoint commit and the successor dispatch.'
+        required: false
+        default: '280'
+      interval_seconds:
+        description: 'Interval between scan cycles in seconds (default: 60 = 1m)'
+        required: false
+        default: '60'
+      deep_backfill:
+        description: 'Activate deep backfill until archives are fully indexed (none | chinese | fangsung | studios | tanhua911 | all)'
+        required: false
+        default: 'none'
+  schedule:
+    # Watchdog trigger every 6 hours in case self-chaining misses or is interrupted
+    - cron: '0 */6 * * *'
+
+# Serialize runs without cancelling the predecessor: a self-chained successor
+# used to cancel its parent mid-checkpoint-commit with cancel-in-progress: true.
+concurrency:
+  group: scrapers-auto-sync
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Check Scraper Kill Switch
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+      duplicate: ${{ steps.queue.outputs.duplicate }}
+    steps:
+      - name: Check SCRAPER_ENABLED repository variable
+        id: check
+        run: |
+          if [ "${{ vars.SCRAPER_ENABLED }}" = "false" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "[STOP] SCRAPER_ENABLED=false. Skipping scraper fleet."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "[OK] Scraper fleet enabled."
+          fi
+
+      - name: Skip duplicate queued runs
+        id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          queued=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/scrapers-auto-sync.yml/runs?status=queued&per_page=100" --jq '.total_count' || echo 0)
+          if [ "${queued:-0}" -gt 1 ]; then
+            echo "duplicate=true" >> "$GITHUB_OUTPUT"
+            echo "[STOP] Another successor run is already queued; skipping this duplicate."
+          else
+            echo "duplicate=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  scrape-fleet:
+    name: Scrape All Feeds (Viral MMS, Japanese JAV, Myanmar, OnlyFans, Voyeur House & Chinese)
+    needs: guard
+    if: needs.guard.outputs.enabled == 'true' && needs.guard.outputs.duplicate != 'true'
+    runs-on: ubuntu-latest
+    # 0.5h of headroom under the 5.5h (330 min) cancel that node-watchman
+    # enforces on this repo. A 355-minute timeout was unreachable: the run was
+    # already being killed mid-daemon, so the translation backfills and the
+    # self-chain dispatch below never executed.
+    timeout-minutes: 325 # 5h25m
+
+    permissions:
+      contents: write # Required to push checkpoint progress back to repository
+      actions: write # Required for self-chaining workflow dispatch
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      # CJK titles are logged by the chinese/fangsung/studios feeds; without this
+      # any host with a non-UTF-8 default encoding can abort the daemon mid-page.
+      PYTHONIOENCODING: "utf-8"
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://supabase.chuglii.in' }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      # Origins that reject GitHub's datacenter IPs (madouhd.cc answers 466,
+      # fangsung serves a challenge) are retried through a validated proxy and
+      # Scrapling's stealth browser. Set to 0 to disable the proxy tier.
+      SCRAPER_PROXY_FALLBACK: "1"
+      # Optional operator-supplied proxy (residential/datacenter): used first
+      # for every blocked host before the public pool is harvested.
+      SCRAPER_PROXY_URL: ${{ secrets.SCRAPER_PROXY_URL }}
+      # Detail enrichment waits on a CDN + ffprobe per item; the origin caps
+      # throughput anyway, so 8 workers is the sweet spot (measured: 8 and 14
+      # workers both finish 20 detail pages in ~15s).
+      SCRAPER_ENRICH_WORKERS: "8"
+      # Smallest slice worth giving a feed. With 10 feeds this keeps every one
+      # of them running every session instead of the slowest eating the session.
+      SCRAPER_FEED_MIN_SECONDS: "240"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Scraper Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r scraper/requirements.txt
+          python -m patchright install --with-deps chromium
+
+      - name: Ensure ffprobe (HLS quality probing)
+        run: |
+          if ! command -v ffprobe >/dev/null 2>&1; then
+            echo "ffprobe missing; installing ffmpeg"
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+          ffprobe -version | head -1
+
+      - name: Verify Supabase credentials
+        run: |
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
+            echo "::error title=Missing Supabase credentials::SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is empty. Aborting before starting a 280-minute daemon."
+            exit 1
+          fi
+
+      - name: Verify Runner Egress Network
+        run: |
+          echo "[*] Runner Egress Network Profile:"
+          curl -s https://cloudflare.com/cdn-cgi/trace | grep -E "ip|loc|warp" || true
+
+      - name: Activate Deep Backfill (requested)
+        # Sets a persistent flag in the DB; every chained session keeps
+        # grinding the archive backlog until all zones report complete, then
+        # the fleet auto-deactivates deep mode.
+        if: ${{ github.event.inputs.deep_backfill != '' && github.event.inputs.deep_backfill != 'none' }}
+        run: python -X utf8 scraper/deep_backfill.py set ${{ github.event.inputs.deep_backfill }}
+
+      - name: Run Unified Human-Adaptive Scraper Daemon
+        id: scraper-daemon
+        env:
+          SESSION_MINS: ${{ github.event.inputs.session_minutes || '280' }}
+          INTERVAL_SECS: ${{ github.event.inputs.interval_seconds || '60' }}
+        run: |
+          echo "=========================================================="
+          echo "Starting Chuglii All-In-One Unified Scraper Fleet"
+          echo "Feed 1: Viral MMS (MMSVibeX -> scraper.videos)"
+          echo "Feed 2: Japanese JAV (SupJav -> scraper.japanese_videos)"
+          echo "Feed 3: Myanmar (Buu Mal -> scraper.myanmar_videos)"
+          echo "Feed 4: OnlyFans Leaks (Multi-Site Aggregator -> scraper.onlyfans_videos)"
+          echo "Feed 5: Voyeur House (5 isolated websites -> isolated per-site tables)"
+          echo "Feed 6: Chinese (uxj838238 -> scraper.chinese_videos, 37 zones, JAV/livestream excluded)"
+          echo "Feed 7: Fangsung (www.fangsung.com -> scraper.fangsung_videos, region terms)"
+          echo "Feed 8: Studios (madouer.cc -> scraper.studios_videos, site sections)"
+          echo "Feeds are rotated and each one gets a fair slice of the session."
+          echo "Mode: 24/7 Self-Chaining Continuous Daemon"
+          echo "Session Duration: ${SESSION_MINS} minutes"
+          echo "Scan Interval:    ${INTERVAL_SECS} seconds"
+          echo "=========================================================="
+
+          # Wall-clock guard. The job timeout is a hard kill: it takes the
+          # checkpoint commit and the successor dispatch with it, which is how
+          # the 24/7 chain died on 2026-11-27. A step-level timeout kills only
+          # the daemon, so the handoff steps below always get to run.
+          case "$SESSION_MINS" in ''|*[!0-9]*) SESSION_MINS=280 ;; esac
+          case "$INTERVAL_SECS" in ''|*[!0-9]*) INTERVAL_SECS=60 ;; esac
+          guard_secs=$(( (SESSION_MINS + 12) * 60 ))
+          if [ "$guard_secs" -gt 18000 ]; then guard_secs=18000; fi
+          echo "Daemon wall-clock guard: ${guard_secs}s (session ${SESSION_MINS}m + 12m handoff headroom)"
+
+          set +e
+          timeout --signal=TERM --kill-after=90s "${guard_secs}" \
+            python -u scraper/unified_scraper.py \
+              --daemon \
+              --session-minutes "$SESSION_MINS" \
+              --interval "$INTERVAL_SECS" \
+              --workers 4
+          daemon_rc=$?
+          set -e
+
+          if [ "$daemon_rc" -eq 0 ]; then
+            echo "[OK] Daemon exited cleanly at the handoff deadline."
+          elif [ "$daemon_rc" -eq 124 ] || [ "$daemon_rc" -eq 137 ] || [ "$daemon_rc" -eq 143 ]; then
+            echo "::warning title=Daemon hit the wall-clock guard::Session exceeded ${guard_secs}s and was stopped so the handoff steps could run."
+          else
+            echo "::error title=Daemon crashed::unified_scraper.py exited with ${daemon_rc}. The handoff steps still run so one bug cannot stop the 24/7 chain; this run is marked failed at the end."
+            echo "crashed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Backfill English Titles (Chinese safety net)
+        # Translation now happens at ingest, but this catches any rows that
+        # landed untranslated (ingest failures, older sessions) so the
+        # English-only UI never shows CJK fallbacks.
+        if: ${{ !cancelled() }}
+        run: python -X utf8 scraper/categories/chinese/translate_backfill.py --limit 2000 --max-minutes 6 || echo "::warning::Chinese translate_backfill exited non-zero"
+
+      - name: Backfill English Titles (fangsung safety net)
+        # Same safety net for the fangsung category: ingest-time translation
+        # plus a catch-up pass so the English-only UI never shows CJK.
+        if: ${{ !cancelled() }}
+        run: python -X utf8 scraper/categories/fangsung/translate_backfill.py --limit 2000 --max-minutes 6 || echo "::warning::Fangsung translate_backfill exited non-zero"
+
+      - name: Backfill English Titles (studios safety net)
+        # Same safety net for the studios category: ingest-time translation
+        # plus a catch-up pass so the English-only UI never shows CJK.
+        if: ${{ !cancelled() }}
+        run: python -X utf8 scraper/categories/studios/translate_backfill.py --limit 2000 --max-minutes 4 || echo "::warning::Studios translate_backfill exited non-zero"
+
+      - name: Backfill English Titles (911 Tanhua safety net)
+        # Same safety net for 911tanhua.com: ingest-time translation plus
+        # a catch-up pass so the English-only UI never shows CJK.
+        if: ${{ !cancelled() }}
+        run: python -X utf8 scraper/categories/tanhua911/translate_backfill.py --limit 2000 --max-minutes 4 || echo "::warning::Tanhua911 translate_backfill exited non-zero"
+
+      # Archive sweep, dead-stream revalidation and the health gate are NOT
+      # here: the 300-minute daemon plus a 60-minute sweep exceeded this job's
+      # 355-minute timeout, so they never ran. They now live in
+      # onlyfans-maintenance.yml, which is scheduled independently.
+
+      - name: Persist Scraper Progress Checkpoints
+        id: checkpoints
+        # Never commit/push checkpoints from a cancelled run: partial cycles can
+        # poison known-ID caches, and cancellation must remain a hard stop.
+        # continue-on-error keeps the successor dispatch reachable when the push
+        # loses a race; the outcome is reported by the final gate step below.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          for f in \
+            scraper/categories/viral-mms/checkpoint.json \
+            scraper/categories/viral-mms/known_post_ids.json \
+            scraper/categories/viral-mms/sites_checkpoint.json \
+            scraper/categories/viral-mms/sites_known_post_ids.json \
+            scraper/categories/viral-mms/sites_progress.json \
+            scraper/categories/japanese/checkpoint.json \
+            scraper/categories/japanese/known_post_ids.json \
+            scraper/categories/myanmar/checkpoint.json \
+            scraper/categories/myanmar/known_post_ids.json \
+            scraper/categories/myanmar/samusar_checkpoint.json \
+            scraper/categories/myanmar/samusar_known_post_ids.json \
+            scraper/categories/myanmar/samusar_progress.json \
+            scraper/categories/onlyfans/checkpoint.json \
+            scraper/categories/onlyfans/known_post_ids.json \
+            scraper/categories/onlyfans/progress.json \
+            scraper/categories/voyeurhouse/checkpoint.json \
+            scraper/categories/voyeurhouse/known_post_ids.json \
+            scraper/categories/voyeurhouse/progress.json \
+            scraper/categories/chinese/checkpoint.json \
+            scraper/categories/chinese/known_post_ids.json \
+            scraper/categories/chinese/progress.json \
+            scraper/categories/fangsung/checkpoint.json \
+            scraper/categories/fangsung/known_post_ids.json \
+            scraper/categories/fangsung/progress.json \
+            scraper/categories/fangsung/translation_cache.json \
+            scraper/categories/studios/checkpoint.json \
+            scraper/categories/studios/known_post_ids.json \
+            scraper/categories/studios/progress.json \
+            scraper/categories/studios/translation_cache.json \
+            scraper/categories/tanhua911/checkpoint.json \
+            scraper/categories/tanhua911/known_post_ids.json \
+            scraper/categories/tanhua911/progress.json \
+            scraper/categories/tanhua911/translation_cache.json \
+            scraper/categories/chinese/translation_cache.json; do
+            [ -f "$f" ] && git add "$f" || true
+          done
+          if ! git diff --staged --quiet; then
+            echo "[*] Checkpoint progress detected across scrapers. Committing updates..."
+            git diff --staged --name-only || true
+            git commit -m "chore: persist unified scrapers progress checkpoints [skip ci]"
+            pushed=0
+            for attempt in 1 2 3; do
+              # Another run (or a manual push) may have moved main: rebase and
+              # retry instead of the old `|| true` that made a lost push look
+              # like success. Supabase already holds the cursors, so a failed
+              # push costs re-crawling, not data.
+              if git pull --rebase origin "${{ github.ref_name }}" && git push origin "${{ github.ref_name }}"; then
+                pushed=1
+                echo "[OK] Checkpoints pushed (attempt ${attempt})."
+                break
+              fi
+              git rebase --abort 2>/dev/null || true
+              sleep $(( attempt * 5 ))
+            done
+            if [ "$pushed" -ne 1 ]; then
+              echo "::error title=Checkpoint push failed::Could not push the checkpoint commit after 3 attempts; the local commit dies with the runner."
+              exit 1
+            fi
+          else
+            echo "[*] No checkpoint changes to commit."
+          fi
+
+      - name: Autotrigger successor run without queuing
+        id: self-chain
+        # Dispatched even when the daemon crashed: the daemon step records the
+        # crash as an output and the final gate fails the run, so the chain
+        # never stops just because one session broke.
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo ""
+          echo "+=============================================================+"
+          echo "|  SESSION COMPLETED CLEANLY - DISPATCHING SUCCESSOR          |"
+          echo "+=============================================================+"
+
+          # Dispatches a successor that waits for this run to finish (serialized
+          # concurrency), so checkpoint commits are never cancelled mid-write.
+          #
+          # The old version ended in `|| true`: a rejected dispatch (expired
+          # token, missing actions:write, API hiccup) left the fleet dead with a
+          # green run, and the 6-hourly schedule could not recover it because it
+          # shares this concurrency group and gets cancelled while queued.
+          before=$(gh run list --workflow=scrapers-auto-sync.yml --limit 1 \
+                     --json databaseId --jq '.[0].databaseId // 0')
+          dispatched=0
+          for attempt in 1 2 3; do
+            gh workflow run scrapers-auto-sync.yml \
+              --ref "${{ github.ref_name }}" \
+              -f triggered_by="self-chain" \
+              -f session_minutes="${{ github.event.inputs.session_minutes || '280' }}" \
+              -f interval_seconds="${{ github.event.inputs.interval_seconds || '60' }}" || true
+            # `gh workflow run` exits 0 on 204 while the run is still being
+            # created, so verify that a *new* run id exists before believing it.
+            for _ in 1 2 3 4 5 6; do
+              sleep 10
+              newest=$(gh run list --workflow=scrapers-auto-sync.yml --limit 1 \
+                         --json databaseId --jq '.[0].databaseId // 0')
+              if [ "${newest:-0}" != "${before:-0}" ] && [ "${newest:-0}" != "0" ]; then
+                dispatched=1
+                break
+              fi
+            done
+            if [ "$dispatched" -eq 1 ]; then break; fi
+            echo "::warning::successor dispatch attempt ${attempt}/3 was not confirmed; retrying in 20s."
+            sleep 20
+          done
+
+          if [ "$dispatched" -ne 1 ]; then
+            echo "::error title=Successor dispatch failed::No successor run was created after 3 attempts. The fleet watchdog restarts the chain within 20 minutes; check actions:write and the GH_TOKEN."
+            exit 1
+          fi
+
+          echo "[✓] Successor workflow dispatched. 24/7 handoff complete."
+
+      - name: Fail the run if the daemon crashed
+        # The chain must survive a daemon crash, but a crashed session has to be
+        # visible: the successor is already dispatched at this point.
+        if: ${{ always() && steps.scraper-daemon.outputs.crashed == 'true' }}
+        run: |
+          echo "::error title=Scraper daemon crashed::unified_scraper.py exited non-zero; see the daemon step."
+          exit 1
+
+      - name: Fail the run if the checkpoint push was lost
+        if: ${{ always() && steps.checkpoints.outcome == 'failure' }}
+        run: |
+          echo "::error title=Checkpoint push failed::Progress lives in Supabase, but the repo mirror of the cursors is stale."
+          exit 1

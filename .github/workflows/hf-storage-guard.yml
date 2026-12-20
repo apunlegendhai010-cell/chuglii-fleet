@@ -1,0 +1,59 @@
+# =============================================================================
+# Hugging Face Backup Storage Guard
+# =============================================================================
+# Runs independently once per day so legacy history/* files, orphaned .tar.gz
+# archives, excess daily snapshots, or uncommitted Git/LFS/Xet history can never
+# silently accumulate — even if supabase-host.yml restarts or lags behind.
+# =============================================================================
+
+name: HF Storage Guard
+
+on:
+  schedule:
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force_squash:
+        description: 'Force super_squash_history even below commit threshold'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hf-storage-guard
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Prune & squash HF backup vault
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+
+      - name: Enforce HF retention & history cap
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO || secrets.HF_REPO }}
+          HF_MAX_DAILY: '2'
+          HF_RETENTION_DAYS: '2'
+          HF_SQUASH_AT_COMMITS: '6'
+          HF_MAX_STORAGE_GB: '3'
+          FORCE_SQUASH: ${{ github.event.inputs.force_squash || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ] || [ -z "${HF_REPO:-}" ]; then
+            echo "HF_TOKEN / HF_REPO not configured — skipping"
+            exit 0
+          fi
+          if [ "$FORCE_SQUASH" = "true" ]; then
+            bash infra/supabase/utils/huggingface-backup.sh prune --squash
+          else
+            bash infra/supabase/utils/huggingface-backup.sh prune
+          fi
+          echo "--- Current vault state ---"
+          bash infra/supabase/utils/huggingface-backup.sh list

@@ -1,0 +1,37 @@
+{
+  "categories": {
+    "amateur": {
+      "completed": false,
+      "max_pages": 1655,
+      "stall_count": 0,
+      "current_page": 1121
+    },
+    "popular": {
+      "completed": true,
+      "max_pages": 3,
+      "current_page": 4
+    },
+    "censored-jav": {
+      "completed": false,
+      "max_pages": 6555,
+      "stall_count": 0,
+      "current_page": 1119
+    },
+    "uncensored-jav": {
+      "completed": false,
+      "max_pages": 1958,
+      "stall_count": 0,
+      "current_page": 1121
+    },
+    "reducing-mosaic": {
+      "completed": false,
+      "max_pages": 4692,
+      "stall_count": 0,
+      "current_page": 1119
+    }
+  },
+  "stats": {
+    "last_sync": "2026-12-16T13:38:19Z",
+    "total_ingested": 47901
+  }
+}

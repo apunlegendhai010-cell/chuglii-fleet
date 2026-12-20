@@ -132,3 +132,32 @@ relay-key.txt NOT ignored
 
 # Local key file — never commit
 workers/streamain-proxy/relay-key.txt
+
+
+# ── Single-repo fleet: Supabase self-hosted runtime state ────────────────────
+# Tracked stack files live in infra/supabase/; these are runtime data/secrets.
+infra/supabase/.env
+infra/supabase/*.tar.zst*
+infra/supabase/supabase-pgdata.tar.zst*
+infra/supabase/volumes/db/data/
+infra/supabase/volumes/storage/
+infra/supabase/volumes/redis/data/
+infra/supabase/volumes/inbucket/data/
+infra/supabase/volumes/api/.env
+infra/supabase/db-backups/
+infra/supabase/appendonlydir/
+infra/supabase/dump.rdb*
+infra/supabase/pgsodium_root.key
+infra/supabase/postgresql.auto.conf*
+infra/supabase/.state-settings.env*
+infra/supabase/.state-baseline
+infra/supabase/.cf-creds
+infra/supabase/.cf_push_last
+infra/supabase/state-ts
+infra/supabase/db-config-snapshot/
+infra/supabase/.env.*
+
+# Scraper runtime state
+scraper/.cache/
+cf_session.json
+scraper/.runlogs/

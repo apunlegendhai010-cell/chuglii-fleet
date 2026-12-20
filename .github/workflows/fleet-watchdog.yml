@@ -1,0 +1,99 @@
+name: Fleet Watchdog (restart a stalled scraper chain)
+
+# Why this workflow exists
+# -----------------------
+# The scraper fleet keeps itself alive by dispatching its own successor session
+# at the end of every run. That is the only thing making it 24/7, and until now
+# there was no way back from a single failed handoff.
+#
+# The scheduled trigger inside scrapers-auto-sync.yml cannot cover the gap: it
+# shares the fleet's concurrency group, so GitHub cancels its queued run while a
+# session holds the lock. Every "Scraper Fleet (scheduled all-feeds)" run on
+# 2026-12-06 (04:35, 23:33 on 12-05, 14:48 ...) was cancelled 5-35 s after it
+# was created, with zero jobs, exactly like that -- the safety net was dead.
+#
+# This watchdog runs in its OWN concurrency group, so nothing in the fleet can
+# cancel it. It looks at the fleet's run list and dispatches a recovery session
+# only when no run is in progress or queued.
+
+on:
+  schedule:
+    # Every 20 minutes: a stalled chain is picked up well inside one session's
+    # worth of lost time, at three API calls per tick.
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write # required for `gh workflow run`
+
+concurrency:
+  group: fleet-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    name: Restart the fleet when no run is alive
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Dispatch a recovery session when the chain is stalled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # An operator kill switch must also stop the watchdog, not just the fleet.
+          enabled="true"
+          if ! enabled=$(gh api "repos/${REPO}/actions/variables/SCRAPER_ENABLED" --jq '.value' 2>/dev/null); then
+            enabled="true" # variable not defined = enabled, matching the fleet guard
+          fi
+          if [ "${enabled}" = "false" ]; then
+            echo "[STOP] SCRAPER_ENABLED=false. Not restarting the fleet."
+            exit 0
+          fi
+
+          active=$(gh api "repos/${REPO}/actions/workflows/scrapers-auto-sync.yml/runs?per_page=30" \
+            --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending")] | length')
+          if [ "${active:-0}" -gt 0 ]; then
+            echo "[OK] ${active} fleet run(s) in progress or queued; the chain is alive."
+            exit 0
+          fi
+
+          latest=$(gh api "repos/${REPO}/actions/workflows/scrapers-auto-sync.yml/runs?per_page=1" \
+            --jq '.workflow_runs[0] | "\(.run_number) \(.conclusion) \(.created_at)"')
+          echo "[!] No fleet run is alive. Last run: ${latest}"
+          echo "[!] Dispatching a recovery session..."
+
+          before=$(gh api "repos/${REPO}/actions/workflows/scrapers-auto-sync.yml/runs?per_page=1" \
+                     --jq '.workflow_runs[0].id // 0')
+          dispatched=0
+          for attempt in 1 2 3; do
+            gh workflow run scrapers-auto-sync.yml \
+              --ref "${{ github.ref_name }}" \
+              -f triggered_by="watchdog" \
+              -f session_minutes="280" \
+              -f interval_seconds="60" || true
+            for _ in 1 2 3 4 5 6; do
+              sleep 10
+              newest=$(gh api "repos/${REPO}/actions/workflows/scrapers-auto-sync.yml/runs?per_page=1" \
+                         --jq '.workflow_runs[0].id // 0')
+              if [ "${newest:-0}" != "${before:-0}" ] && [ "${newest:-0}" != "0" ]; then
+                dispatched=1
+                break
+              fi
+            done
+            if [ "${dispatched}" -eq 1 ]; then break; fi
+            echo "::warning::watchdog dispatch attempt ${attempt}/3 was not confirmed; retrying in 20s."
+            sleep 20
+          done
+
+          if [ "${dispatched}" -ne 1 ]; then
+            echo "::error title=Watchdog could not restart the fleet::No recovery run was created after 3 attempts. Check actions:write on this workflow and the repository's Actions permissions."
+            exit 1
+          fi
+          echo "[✓] Recovery session dispatched. Chain restarted."

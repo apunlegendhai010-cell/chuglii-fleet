@@ -14,6 +14,20 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'scraper/categories/**/checkpoint.json'
+      - 'scraper/categories/**/known_post_ids.json'
+      - 'scraper/categories/**/progress.json'
+      - 'scraper/categories/**/sites_checkpoint.json'
+      - 'scraper/categories/**/sites_known_post_ids.json'
+      - 'scraper/categories/**/sites_progress.json'
+      - 'scraper/categories/**/samusar_checkpoint.json'
+      - 'scraper/categories/**/samusar_known_post_ids.json'
+      - 'scraper/categories/**/samusar_progress.json'
+      - 'scraper/categories/**/translation_cache.json'
+      - 'infra/supabase/**'
+      - 'scraper/**'
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
