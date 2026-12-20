@@ -883,7 +883,7 @@ jobs:
               # PGDATA snapshot is the primary boot path; still prove the state
               # archive carries a database manifest so fallback can never boot
               # an empty database and snapshot over the good archive.
-              if ! tar -tf ./supabase-state.tar.zst 2>/dev/null | grep -qE '(^|\./)db-backups/manifest\.tsv$'; then
+              if ! tar -tf ./supabase-state.tar.zst 2>/dev/null | grep -E '(^|\./)db-backups/manifest\.tsv$' >/dev/null; then
                 echo "::error::state archive contains no database manifest; refusing to start a silent fresh database"
                 exit 1
               fi
