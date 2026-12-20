@@ -169,9 +169,12 @@ jobs:
           PROCESSOR_WORKERS: '5'
           PROCESSOR_JOB_TIMEOUT_MINUTES: '60'
           PROCESSOR_MIN_FREE_GB: '20'
-          # Must stay under the 10 GB GitHub cache entry limit, since the
-          # master cache is now persisted between sessions (see the cache step).
-          PROCESSOR_CACHE_GB: '8'
+          # Small on purpose: D:/videos/cache is persisted by actions/cache
+          # after the session, and a 6-8 GB entry took so long to upload that
+          # the queued next session sat idle for it (2026-12-20). Masters are
+          # now re-downloadable quota-free from the GoFile transfer tier, so a
+          # 2 GB resume window is enough.
+          PROCESSOR_CACHE_GB: '2'
           PROCESSOR_RECOVER_MINUTES: '60'
           PROCESSOR_BACKLOG_ALERT: '25'
           # Operator alert sink for processor-level incidents (Uploadg daily
@@ -207,6 +210,9 @@ jobs:
       - name: 'Cache · save master archive'
         if: always()
         continue-on-error: true
+        # Bounded: a multi-GB cache upload used to stall the run (and the next
+        # session queued behind it) for many minutes after the session ended.
+        timeout-minutes: 8
         uses: actions/cache/save@v4
         with:
           path: D:/videos/cache
