@@ -548,7 +548,7 @@ fi
 # uses the EXACT BACKUP_FILE path string so the version hash matches
 # actions/cache/restore@v6 — see save-actions-cache.cjs.
 if [ -s ./supabase-state.tar.zst ] && [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] \
-   && [ "$(( ${SLOT:-0} % 3 ))" -eq 0 ]; then
+   && [ "$(( ${SLOT:-0} % 3 ))" -eq 0 ] && [ -d utils/node_modules/@actions/cache ]; then
   echo "  💾 pushing real-time snapshot to GitHub Actions Cache..."
   node utils/save-actions-cache.cjs ./supabase-state.tar.zst 2>&1 || true
 fi
