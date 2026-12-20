@@ -613,10 +613,11 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 		remuxDur.Milliseconds(), tout.dur.Milliseconds(), uploadDur.Milliseconds(),
 		float64(fileSize)/(1<<20), len(links2))
 	logf("processing: %s uploaded to %d playback hosts and saved", filename, len(links2))
-	// The MewPocket copy was a transfer buffer: the recording is now on the
-	// playback hosts, so free that storage.
-	cleanupMewPocketMaster(job, processedPath, logf, warnf)
-	cleanupGoFileMaster(job, processedPath, logf, warnf)
+	// The MewPocket/GoFile copies are transfer buffers: the recording is now on
+	// the playback hosts, so free that storage. Pass rawPath so promoting a sole
+	// master preserves the untouched original recording in Uploadg.
+	cleanupMewPocketMaster(job, rawPath, logf, warnf)
+	cleanupGoFileMaster(job, rawPath, logf, warnf)
 	pruneCache(cfg)
 	return nil
 }
@@ -1057,30 +1058,51 @@ func ensureMP4Name(name string) string {
 }
 
 // ffmpegProcess turns the downloaded recording into a streamable MP4
-// (faststart: moov atom before mdat). Default is a lossless -c copy remux;
-// with cfg.Compress it instead does a light x264 CRF transcode to shrink the
-// file before uploading to playback hosts.
+// (faststart: moov atom before mdat). Used as fallback when ffprobe fails on
+// the raw master; honors both CompressMode ("always") and legacy cfg.Compress
+// and aligns repair/encoding flags with media.go.
 func ffmpegProcess(ctx context.Context, in, out string, cfg *Config, warnf func(string, ...any)) error {
-	args := []string{"-y", "-hide_banner", "-loglevel", "error", "-i", in}
-	if cfg != nil && cfg.Compress {
-		crf := cfg.CRF
-		if crf <= 0 {
-			crf = 23
+	args := []string{
+		"-y", "-hide_banner", "-loglevel", "error", "-nostats",
+		"-fflags", "+genpts",
+		"-i", in,
+		"-map", "0:v:0",
+		"-map", "0:a:0?",
+	}
+	alwaysCompress := false
+	if cfg != nil {
+		mode := strings.ToLower(strings.TrimSpace(cfg.CompressMode))
+		alwaysCompress = cfg.Compress || mode == "always" || mode == "true" || mode == "1" || mode == "yes" || mode == "on"
+	}
+	if alwaysCompress {
+		crf := 18
+		preset := "faster"
+		audioBitrate := "192k"
+		if cfg.CRF > 0 {
+			crf = cfg.CRF
 		}
-		preset := cfg.Preset
-		if preset == "" {
-			preset = "veryfast"
+		if cfg.Preset != "" {
+			preset = cfg.Preset
+		}
+		if cfg.AudioBitrate != "" {
+			audioBitrate = cfg.AudioBitrate
 		}
 		args = append(args,
 			"-c:v", "libx264", "-preset", preset, "-crf", strconv.Itoa(crf),
-			"-c:a", "aac", "-b:a", "128k",
-			"-movflags", "+faststart", "-f", "mp4", out)
+			"-profile:v", "high", "-pix_fmt", "yuv420p",
+			"-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+			"-c:a", "aac", "-b:a", audioBitrate,
+			"-movflags", "+faststart+write_colr",
+			"-avoid_negative_ts", "make_zero",
+			"-max_muxing_queue_size", "4096",
+			"-f", "mp4", out)
 	} else {
 		args = append(args,
 			"-c", "copy",
 			"-movflags", "+faststart",
-			"-f", "mp4",
-			out)
+			"-avoid_negative_ts", "make_zero",
+			"-max_muxing_queue_size", "4096",
+			"-f", "mp4", out)
 	}
 	cmd := config.FFmpegCommandContext(ctx, args...)
 	var stderr bytes.Buffer

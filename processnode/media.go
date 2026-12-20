@@ -3,8 +3,10 @@ package processnode
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"strconv"
@@ -478,8 +480,20 @@ func buildTranscodeArgs(in, out string, plan processingPlan, o transcodeOpts) []
 		"-preset", o.Preset,
 		"-crf", strconv.Itoa(o.CRF),
 		"-profile:v", "high",
-		"-pix_fmt", "yuv420p",
 	)
+	if plan.TargetHeight > 0 && plan.TargetHeight <= 1080 {
+		args = append(args, "-level:v", "4.1")
+	}
+	args = append(args,
+		"-pix_fmt", "yuv420p",
+		"-color_range", "tv",
+		"-colorspace", "bt709",
+		"-color_primaries", "bt709",
+		"-color_trc", "bt709",
+	)
+	if o.Tolerant {
+		args = append(args, "-fps_mode", "cfr")
+	}
 	if plan.MaxBitrateKbps > 0 {
 		args = append(args,
 			"-maxrate", fmt.Sprintf("%dk", plan.MaxBitrateKbps),
@@ -505,7 +519,7 @@ func buildTranscodeArgs(in, out string, plan processingPlan, o transcodeOpts) []
 	if !plan.HasAudio {
 		args = append(args,
 			"-an",
-			"-movflags", "+faststart",
+			"-movflags", "+faststart+write_colr",
 			"-avoid_negative_ts", "make_zero",
 			"-max_muxing_queue_size", "4096",
 			"-f", "mp4", out,
@@ -515,7 +529,7 @@ func buildTranscodeArgs(in, out string, plan processingPlan, o transcodeOpts) []
 	args = append(args,
 		"-c:a", "aac",
 		"-b:a", audioBitrate,
-		"-movflags", "+faststart",
+		"-movflags", "+faststart+write_colr",
 		"-avoid_negative_ts", "make_zero",
 		"-max_muxing_queue_size", "4096",
 		"-f", "mp4", out,
@@ -537,9 +551,86 @@ func runFFmpeg(ctx context.Context, args []string, warnf func(string, ...any)) e
 	return nil
 }
 
-// validateMediaOutput checks the produced file is playable, has a video
-// stream, matches the expected duration and has no gross A/V length mismatch
-// after the sync-repair pass.
+// verifyMP4FastStart walks top-level ISO BMFF / MP4 boxes and verifies that
+// the `moov` atom appears before the first `mdat` atom so browsers can start
+// playback and seek without downloading the whole file.
+func verifyMP4FastStart(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	fileSize := st.Size()
+
+	var (
+		firstMoov int64 = -1
+		firstMdat int64 = -1
+		pos       int64
+		hdr       [8]byte
+		ext       [8]byte
+	)
+	for pos < fileSize {
+		if _, err := io.ReadFull(f, hdr[:]); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				break
+			}
+			return err
+		}
+		boxSize := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		boxType := string(hdr[4:8])
+		headerLen := int64(8)
+
+		if boxSize == 1 {
+			if _, err := io.ReadFull(f, ext[:]); err != nil {
+				return fmt.Errorf("truncated extended MP4 box header at offset %d", pos)
+			}
+			large := binary.BigEndian.Uint64(ext[:])
+			if large < 16 || large > uint64(fileSize-pos) {
+				return fmt.Errorf("invalid extended MP4 box size %d for %q at offset %d", large, boxType, pos)
+			}
+			boxSize = int64(large)
+			headerLen = 16
+		} else if boxSize == 0 {
+			// Extends to EOF.
+			boxSize = fileSize - pos
+		} else if boxSize < headerLen || boxSize > fileSize-pos {
+			return fmt.Errorf("invalid MP4 box size %d for %q at offset %d", boxSize, boxType, pos)
+		}
+
+		if boxType == "moov" && firstMoov == -1 {
+			firstMoov = pos
+		} else if boxType == "mdat" && firstMdat == -1 {
+			firstMdat = pos
+		}
+		if firstMoov != -1 && firstMdat != -1 {
+			break
+		}
+
+		skip := boxSize - headerLen
+		if skip > 0 {
+			if _, err := f.Seek(skip, io.SeekCurrent); err != nil {
+				return err
+			}
+		}
+		pos += boxSize
+	}
+	if firstMoov == -1 {
+		return fmt.Errorf("mp4 missing moov atom")
+	}
+	if firstMdat != -1 && firstMoov > firstMdat {
+		return fmt.Errorf("mp4 is not faststart (moov at %d after mdat at %d)", firstMoov, firstMdat)
+	}
+	return nil
+}
+
+// validateMediaOutput checks the produced file is playable, faststart-ordered,
+// has a video stream, matches the expected duration and has no gross A/V length
+// mismatch after the sync-repair pass.
 func validateMediaOutput(ctx context.Context, path string, expectedDur float64) error {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -547,6 +638,9 @@ func validateMediaOutput(ctx context.Context, path string, expectedDur float64) 
 	}
 	if st.Size() == 0 {
 		return fmt.Errorf("output file is empty")
+	}
+	if err := verifyMP4FastStart(path); err != nil {
+		return err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
@@ -563,13 +657,13 @@ func validateMediaOutput(ctx context.Context, path string, expectedDur float64) 
 		got = vDur
 	}
 	if expectedDur > 0 && got > 0 {
-		tol := math.Max(60, 0.35*expectedDur)
+		tol := math.Max(30, 0.10*expectedDur)
 		if math.Abs(got-expectedDur) > tol {
 			return fmt.Errorf("duration mismatch: got %.0fs want %.0fs (tolerance %.0fs)", got, expectedDur, tol)
 		}
 	}
 	if _, _, _, aDur, hasAudio := p.audio(); hasAudio && vDur > 0 && aDur > 0 {
-		if math.Abs(vDur-aDur) > math.Max(2.0, 0.02*vDur) {
+		if math.Abs(vDur-aDur) > math.Max(2.0, 0.01*vDur) {
 			return fmt.Errorf("audio/video duration still mismatched: video %.2fs audio %.2fs", vDur, aDur)
 		}
 	}

@@ -162,7 +162,7 @@ jobs:
           # MewPocket image landed ungrouped (2026-12-19: three thumbnails in the
           # account, none in the album).
           MEWPOCKET_ALBUM_VIDEO: ${{ secrets.MEWPOCKET_ALBUM_VIDEO || 'wtle11' }}
-          MEWPOCKET_ALBUM_IMAGE: ${{ secrets.MEWPOCKET_ALBUM_IMAGE || 'hn57i2' }}
+          MEWPOCKET_ALBUM_IMAGE: ${{ secrets.MEWPOCKET_ALBUM_IMAGE || 'nxtcto' }}
           # PeeStream is an upload-only cold-copy master (never deletes).
           PEESTREAM_API_KEY: ${{ secrets.PEESTREAM_API_KEY }}
           # Stream Origin: upload-only cold-copy master (kept forever, original quality).

@@ -2,6 +2,7 @@ package processnode
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,14 +109,28 @@ func TestBuildTranscodeArgsQualityAndSync(t *testing.T) {
 	args := strings.Join(buildTranscodeArgs("in.mp4", "out.mp4", plan, transcodeOpts{
 		CRF: 18, Preset: "faster", AudioBitrate: "192k", SyncRepair: true,
 	}), " ")
-	for _, want := range []string{"libx264", "-crf 18", "-preset faster", "-pix_fmt yuv420p", "aresample=async=1:first_pts=0", "-c:a aac", "-b:a 192k", "-movflags +faststart"} {
+	for _, want := range []string{"libx264", "-crf 18", "-preset faster", "-profile:v high", "-pix_fmt yuv420p", "-color_range tv", "-colorspace bt709", "-color_primaries bt709", "-color_trc bt709", "aresample=async=1:first_pts=0", "-c:a aac", "-b:a 192k", "-movflags +faststart+write_colr"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("transcode args missing %q: %s", want, args)
 		}
 	}
+	if strings.Contains(args, "-level:v 4.1") {
+		t.Errorf("1440p transcode must not force -level:v 4.1: %s", args)
+	}
 	for _, bad := range []string{"scale=", "-maxrate", "-ac 2"} {
 		if strings.Contains(args, bad) {
 			t.Errorf("quality-preserving transcode must not contain %q: %s", bad, args)
+		}
+	}
+	// 1080p tolerant retry sets level 4.1 and -fps_mode cfr.
+	p1080 := mkProbe("hevc", 1920, 1080, "yuv420p", "5000000", 0, 100, "aac", 2, 0, 100)
+	plan1080 := planProcessing(p1080, &Config{CompressMode: "auto"}, 0)
+	tolerant := strings.Join(buildTranscodeArgs("in.mp4", "out.mp4", plan1080, transcodeOpts{
+		CRF: 18, Preset: "faster", AudioBitrate: "192k", SyncRepair: true, Tolerant: true,
+	}), " ")
+	for _, want := range []string{"-level:v 4.1", "-fps_mode cfr", "-err_detect ignore_err"} {
+		if !strings.Contains(tolerant, want) {
+			t.Errorf("1080p tolerant transcode missing %q: %s", want, tolerant)
 		}
 	}
 	// Optional explicit downscale still works when configured.
@@ -124,6 +139,65 @@ func TestBuildTranscodeArgsQualityAndSync(t *testing.T) {
 	}), " ")
 	if !strings.Contains(scaled, "scale=-2:1080:flags=lanczos") {
 		t.Errorf("explicit MaxHeight should scale: %s", scaled)
+	}
+}
+
+func makeMP4Box(boxType string, payload []byte, extended bool) []byte {
+	if extended {
+		size := uint64(16 + len(payload))
+		buf := make([]byte, size)
+		binary.BigEndian.PutUint32(buf[0:4], 1)
+		copy(buf[4:8], boxType)
+		binary.BigEndian.PutUint64(buf[8:16], size)
+		copy(buf[16:], payload)
+		return buf
+	}
+	size := uint32(8 + len(payload))
+	buf := make([]byte, size)
+	binary.BigEndian.PutUint32(buf[0:4], size)
+	copy(buf[4:8], boxType)
+	copy(buf[8:], payload)
+	return buf
+}
+
+func TestVerifyMP4FastStart(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	ftyp := makeMP4Box("ftyp", []byte("isom0000"), false)
+	moov := makeMP4Box("moov", []byte("meta"), false)
+	mdat := makeMP4Box("mdat", []byte("videodata"), false)
+	mdatExt := makeMP4Box("mdat", []byte("videodata"), true)
+
+	good := append(append([]byte{}, ftyp...), append(moov, mdat...)...)
+	if err := verifyMP4FastStart(write("good.mp4", good)); err != nil {
+		t.Fatalf("expected faststart valid, got: %v", err)
+	}
+
+	goodExt := append(append([]byte{}, ftyp...), append(moov, mdatExt...)...)
+	if err := verifyMP4FastStart(write("good_ext.mp4", goodExt)); err != nil {
+		t.Fatalf("expected extended faststart valid, got: %v", err)
+	}
+
+	slow := append(append([]byte{}, ftyp...), append(mdat, moov...)...)
+	if err := verifyMP4FastStart(write("slow.mp4", slow)); err == nil || !strings.Contains(err.Error(), "not faststart") {
+		t.Fatalf("expected not-faststart error, got: %v", err)
+	}
+
+	slowExt := append(append([]byte{}, ftyp...), append(mdatExt, moov...)...)
+	if err := verifyMP4FastStart(write("slow_ext.mp4", slowExt)); err == nil || !strings.Contains(err.Error(), "not faststart") {
+		t.Fatalf("expected extended not-faststart error, got: %v", err)
+	}
+
+	noMoov := append(append([]byte{}, ftyp...), mdat...)
+	if err := verifyMP4FastStart(write("no_moov.mp4", noMoov)); err == nil || !strings.Contains(err.Error(), "missing moov") {
+		t.Fatalf("expected missing moov error, got: %v", err)
 	}
 }
 
