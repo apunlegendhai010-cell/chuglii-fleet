@@ -71,6 +71,8 @@ function serviceConfigs(env) {
   // Single-repo, single-workflow fleet: fleet.yml contains all 12 long-lived
   // jobs (5 recorders + 5 processors + supabase + scraper).
   if (!env.GITHUB_TOKEN) return [];
+  const notBefore = Date.parse(env.NOT_BEFORE || "");
+  if (Number.isFinite(notBefore) && Date.now() < notBefore) return [];
   const owner = requireOwner(env, "serviceConfigs");
   const repo = env.FLEET_REPO || "chuglii-fleet";
   const token = env.GITHUB_TOKEN;
