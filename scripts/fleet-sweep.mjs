@@ -352,7 +352,9 @@ const ghJson = async (args) => JSON.parse(await gh(args));
 // direction.  If the roster has no node repos, the section says so instead of
 // probing names nothing registered.
 function rosterRepos() {
-  return nodes.map((n) => String(n.node_id)).filter((id) => /^node-\d+$/.test(id)).sort();
+  // Single-repo fleet: all recorder/processor/supabase/scraper workflows live
+  // in chuglii-backend; per-node jobs are identified by matrix job name.
+  return ["chuglii-backend"];
 }
 
 async function sectionActions() {

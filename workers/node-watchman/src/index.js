@@ -68,39 +68,18 @@ function requireOwner(env, label) {
 }
 
 function serviceConfigs(env) {
-  if (String(env.MANAGE_SERVICES ?? "true").toLowerCase() === "false") return [];
+  // Single-repo fleet: all long-lived services run from chuglii-backend as
+  // separate workflows. Each workflow is watched independently.
   if (!env.GITHUB_TOKEN) return [];
   const owner = requireOwner(env, "serviceConfigs");
+  const repo = env.FLEET_REPO || "chuglii-backend";
+  const token = env.GITHUB_TOKEN;
+  const base = { owner, repo, branch: "main", token };
   return [
-    // chuglii-supabase — 24/7 self-hosted Supabase for Chuglii.
-    // Sessions run ~5h05m then exit cleanly without internal crons or self-chaining.
-    // node-watchman is the primary intelligent autotrigger.
-    // It checks every 1 min (fastPoll), automatically purges/cancels duplicate queued runs,
-    // and starts the next session 30s after completion with ZERO queue delay.
-    {
-      owner,
-      token: env.GITHUB_TOKEN,
-      repo: "chuglii-supabase",
-      workflow: "supabase-host.yml",
-      branch: "master",
-      graceMs: 30 * 1000,
-      maxRunDurationMs: 5.5 * 3600 * 1000,
-      throttleMax: 15,
-      fastPoll: true,
-    },
-
-    // chuglii-scraper — 24/7 Automated Multi-Site Video Scraper Fleet.
-    {
-      owner,
-      token: env.GITHUB_TOKEN,
-      repo: "chuglii-scraper",
-      workflow: "scrapers-auto-sync.yml",
-      branch: "main",
-      graceMs: 60 * 1000,
-      maxRunDurationMs: 5.5 * 3600 * 1000,
-      throttleMax: 15,
-      fastPoll: true,
-    },
+    { ...base, workflow: "secure-rdp.yml", graceMs: 20 * 60 * 1000, maxRunDurationMs: 6 * 3600 * 1000, throttleMax: 8 },
+    { ...base, workflow: "processor.yml", graceMs: 5 * 60 * 1000, maxRunDurationMs: 6 * 3600 * 1000, throttleMax: 8 },
+    { ...base, workflow: "supabase-host.yml", graceMs: 30 * 1000, maxRunDurationMs: 5.5 * 3600 * 1000, throttleMax: 15, fastPoll: true },
+    { ...base, workflow: "scrapers-auto-sync.yml", graceMs: 60 * 1000, maxRunDurationMs: 5.5 * 3600 * 1000, throttleMax: 15, fastPoll: true },
   ];
 }
 
@@ -354,7 +333,7 @@ async function evaluateRepo(config, headers) {
 
   const { workflow_runs: runs } = await resp.json();
   const state = {
-    name: repo,
+    name: `${repo} · ${workflow}`,
     needsRestart: false,
     status: null,
     lastRun: null,
@@ -509,7 +488,7 @@ async function evaluateRepo(config, headers) {
 
 async function executeRestart(config, state, headers, env) {
   const { repo, workflow, branch } = config;
-  const key = `${config.owner}/${repo}`;
+  const key = `${config.owner}/${repo}/${workflow}`;
   const now = Date.now();
   if (now - (lastDispatchAt[key] || 0) < DISPATCH_COOLDOWN_MS) {
     console.log(`[${key}] skipping dispatch (cooldown)`);
@@ -615,44 +594,8 @@ async function discoverNodeRepos(account) {
 }
 
 async function buildConfigs(env) {
-  const now = Date.now();
-  if (discoveryCache.configs && now - discoveryCache.at < DISCOVERY_TTL_MS) {
-    return discoveryCache.configs;
-  }
-
-  const configs = serviceConfigs(env);
-  let discoveryFailed = false;
-  for (const account of accountList(env)) {
-    const overrideKey = account.key === "a" ? "NODE_REPOS" : "NODE_REPOS_B";
-    let repos = parseList(env[overrideKey]);
-    if (repos.length === 0) {
-      try {
-        repos = await discoverNodeRepos(account);
-      } catch (err) {
-        console.error(`[${account.owner}] discovery failed: ${err.message}`);
-        discoveryFailed = true;
-      }
-    }
-    for (const repo of repos) {
-      const cfg = nodeConfig(account.owner, repo);
-      // node-6 is the dedicated processing node (never records): its
-      // workflow is processor.yml, not the recorder's secure-rdp.yml.
-      if (PROCESSOR_NODE_REPOS.has(repo)) cfg.workflow = "processor.yml";
-      configs.push({ ...cfg, token: account.token });
-    }
-  }
-
-  // Discovery failed (GitHub API hiccup): keep serving the LAST KNOWN roster
-  // instead of going blind or guessing a hardcoded list — a hardcoded fallback
-  // went stale once already (it kept the suspended account-B fleet alive after
-  // the account died, 2026-12-15).
-  if (discoveryFailed && discoveryCache.configs && discoveryCache.configs.length > 0) {
-    return discoveryCache.configs;
-  }
-
-  const usable = configs.filter((c) => !!c.token);
-  discoveryCache = { at: now, configs: usable };
-  return usable;
+  // Static single-repo workflow roster (no repo discovery needed).
+  return serviceConfigs(env).filter((c) => !!c.token);
 }
 
 async function fetchAllStatus(env) {
@@ -664,7 +607,7 @@ async function fetchAllStatus(env) {
       results[i] = await evaluateRepo(config, ghHeaders(config.token));
       results[i].owner = config.owner;
     } catch {
-      results[i] = { name: config.repo, owner: config.owner, status: "error" };
+      results[i] = { name: `${config.repo} · ${config.workflow}`, owner: config.owner, status: "error" };
     }
   });
   return results;
@@ -733,7 +676,7 @@ export default {
     const isNodeTick = Math.floor(Date.now() / 60000) % 5 === 0;
     await runWithConcurrency(configs, 4, async (config) => {
       if (!config.fastPoll && !isNodeTick) return;
-      const key = `${config.owner}/${config.repo}`;
+      const key = `${config.owner}/${config.repo}/${config.workflow}`;
       const headers = ghHeaders(config.token);
       try {
         const state = await evaluateRepo(config, headers);

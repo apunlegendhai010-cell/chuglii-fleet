@@ -1181,6 +1181,8 @@ func runProcessorNode(c *cli.Context) error {
 	cfg := processnode.DefaultConfig()
 	if v := strings.TrimSpace(os.Getenv("NODE_ID")); v != "" {
 		cfg.NodeID = v
+	} else if os.Getenv("GITHUB_ACTIONS") == "true" {
+		return fmt.Errorf("processor node requires NODE_ID in GitHub Actions (matrix sets NODE_ID per shard)")
 	}
 	if v := strings.TrimSpace(os.Getenv("PROCESSOR_WORK_DIR")); v != "" {
 		cfg.WorkDir = v

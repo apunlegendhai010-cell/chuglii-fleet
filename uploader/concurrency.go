@@ -56,30 +56,33 @@ func scaledCap(base int) int {
 var (
 	hostSemMu sync.RWMutex
 	hostSems  = map[string]chan struct{}{
+		// Every host cap is scaled by PROCESSOR_SHARD_COUNT so multiple processor
+		// shards do not multiply aggregate pressure on shared upload hosts
+		// (recorders leave PROCESSOR_SHARD_COUNT unset => n=1, unchanged).
 		// Video upload hosts
-		"GoFile":     make(chan struct{}, defaultGoFileConcurrency),
-		"VOE.sx":     make(chan struct{}, defaultHostConcurrency),
-		"Streamtape": make(chan struct{}, defaultHostConcurrency),
-		"Mixdrop":    make(chan struct{}, defaultHostConcurrency),
-		"LuluStream": make(chan struct{}, defaultHostConcurrency),
-		"DoodStream": make(chan struct{}, defaultHostConcurrency),
-		"Upload18":   make(chan struct{}, defaultHostConcurrency),
-		"Dropload":   make(chan struct{}, defaultHostConcurrency),
-		"FileHost":   make(chan struct{}, defaultHostConcurrency),
-		"AnonMP4":    make(chan struct{}, defaultHostConcurrency),
-		"VikingFile": make(chan struct{}, defaultHostConcurrency),
-		"AsiaStream": make(chan struct{}, 5),
+		"GoFile":     make(chan struct{}, scaledCap(defaultGoFileConcurrency)),
+		"VOE.sx":     make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"Streamtape": make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"Mixdrop":    make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"LuluStream": make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"DoodStream": make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"Upload18":   make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"Dropload":   make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"FileHost":   make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"AnonMP4":    make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"VikingFile": make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"AsiaStream": make(chan struct{}, scaledCap(5)),
 		// Master-archive tier (see defaultUploadgConcurrency above; scaled by PROCESSOR_SHARD_COUNT).
 		"Uploadg":      make(chan struct{}, scaledCap(defaultUploadgConcurrency)),
 		"GoFileMaster": make(chan struct{}, scaledCap(defaultGoFileMasterConcurrency)),
 		"MewPocket":    make(chan struct{}, scaledCap(defaultMewPocketConcurrency)),
 		// Image upload hosts (thumbnails, sprites, previews)
-		"Catbox":         make(chan struct{}, defaultHostConcurrency),
-		"Pixhost":        make(chan struct{}, defaultHostConcurrency),
-		"freeimage.host": make(chan struct{}, defaultHostConcurrency),
-		"ImgChest":       make(chan struct{}, defaultHostConcurrency),
-		"Imgbox":         make(chan struct{}, defaultHostConcurrency),
-		"ImgBB":          make(chan struct{}, defaultHostConcurrency),
+		"Catbox":         make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"Pixhost":        make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"freeimage.host": make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"ImgChest":       make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"Imgbox":         make(chan struct{}, scaledCap(defaultHostConcurrency)),
+		"ImgBB":          make(chan struct{}, scaledCap(defaultHostConcurrency)),
 	}
 )
 

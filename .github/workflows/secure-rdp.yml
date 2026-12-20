@@ -67,12 +67,14 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       nodes: ${{ steps.cfg.outputs.nodes }}
+      leader: ${{ steps.cfg.outputs.leader }}
     steps:
       - id: cfg
         shell: pwsh
         env:
           INPUT_NODES: ${{ inputs.nodes }}
           VAR_NODES: ${{ vars.RECORDER_NODES }}
+          VAR_PROCESSORS: ${{ vars.PROCESSOR_NODES }}
           FALLBACK_NODES: '["node-1","node-2","node-3","node-4","node-5"]'
         run: |
           $raw = $env:INPUT_NODES
@@ -81,11 +83,23 @@ jobs:
           $parsed = $raw | ConvertFrom-Json
           if ($parsed -is [System.Array]) { $arr = @($parsed | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' }) }
           else { $arr = @("$parsed".Trim()) }
-          if ($arr.Count -eq 0) { $arr = @('node-1') }
+          $arr = @($arr | Select-Object -Unique)
+          if ($arr.Count -eq 0) { throw "RECORDER_NODES resolved to an empty list" }
+          foreach ($n in $arr) {
+            if ($n -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$') { throw "invalid recorder node id: $n" }
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:VAR_PROCESSORS)) {
+            try {
+              $pa = @((($env:VAR_PROCESSORS | ConvertFrom-Json)) | ForEach-Object { "$_".Trim() })
+              $overlap = @($arr | Where-Object { $pa -contains $_ })
+              if ($overlap.Count -gt 0) { throw "recorder/processor node id overlap: $($overlap -join ', ')" }
+            } catch { if ($_.Exception.Message -like 'recorder/processor*') { throw } }
+          }
           $json = ($arr | ConvertTo-Json -Compress)
           if ($arr.Count -eq 1 -and -not $json.StartsWith('[')) { $json = "[$json]" }
           "nodes=$json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Matrix recorder nodes=$json"
+          "leader=$($arr[0])" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Matrix recorder nodes=$json leader=$($arr[0])"
 
   rdp:
     needs: prepare
@@ -104,8 +118,9 @@ jobs:
     env:
       MINI_ENV: ${{ secrets.MINI_ENV }}
       TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-      CHANNEL_POOL_MODE: ${{ vars.CHANNEL_POOL_MODE || secrets.CHANNEL_POOL_MODE }}
+      CHANNEL_POOL_MODE: ${{ vars.CHANNEL_POOL_MODE || 'pooled' }}
       NODE_ID: ${{ matrix.node }}
+      NODE_IS_LEADER: ${{ matrix.node == needs.prepare.outputs.leader }}
       SESSION_DURATION: ${{ secrets.SESSION_DURATION }}
       # Never force-stop channels before the session duration elapses, even if
       # the upload backlog can't finish before the run deadline.  Disables the
@@ -198,15 +213,14 @@ jobs:
           # so a window-sized test said "that run can't be recording" while it
           # still was — and the new run started on top of it, recording the same
           # channels twice until the older run's arbiter cancelled the duplicate.
-          $runMaxMin = if ($env:SESSION_RUN_MAX_MIN) { [int]$env:SESSION_RUN_MAX_MIN } else { 355 }
-          $r = gh run list --workflow secure-rdp.yml --repo "$env:GITHUB_REPOSITORY" --limit 10 --json databaseId,status,startedAt 2>$null | ConvertFrom-Json
-          if ($r) { foreach ($run in $r) { if ($run.databaseId -ne $env:GITHUB_RUN_ID -and $run.status -eq 'in_progress' -and (([DateTime]::UtcNow - [DateTime]::Parse($run.startedAt).ToUniversalTime()).TotalMinutes -lt $runMaxMin)) { gh run cancel $env:GITHUB_RUN_ID --repo "$env:GITHUB_REPOSITORY"; Start-Sleep -Seconds 60; exit 1 } } }
-          # A run waiting in the runner queue can NEVER self-cancel (its steps
-          # don't execute). Since THIS run has a runner, cancel any queued
-          # runs of the same workflow so the account's concurrent-job slot is
-          # freed immediately instead of holding a dead run for hours.
-          $q = gh run list --workflow secure-rdp.yml --repo "$env:GITHUB_REPOSITORY" --limit 10 --json databaseId,status 2>$null | ConvertFrom-Json
-          if ($q) { foreach ($run in $q) { if ($run.databaseId -ne $env:GITHUB_RUN_ID -and $run.status -eq 'queued') { Write-Host "Cancelling queued run $($run.databaseId)"; gh run cancel $run.databaseId --repo "$env:GITHUB_REPOSITORY" 2>$null } } }
+          # Only the matrix leader runs duplicate-session checks. Queued runs are
+          # the legitimate next session and must NOT be cancelled (the workflow
+          # concurrency group already serializes recorder runs).
+          if ($env:NODE_IS_LEADER -eq 'true') {
+            $runMaxMin = if ($env:SESSION_RUN_MAX_MIN) { [int]$env:SESSION_RUN_MAX_MIN } else { 355 }
+            $r = gh run list --workflow secure-rdp.yml --repo "$env:GITHUB_REPOSITORY" --limit 10 --json databaseId,status,startedAt 2>$null | ConvertFrom-Json
+            if ($r) { foreach ($run in $r) { if ($run.databaseId -ne $env:GITHUB_RUN_ID -and $run.status -eq 'in_progress' -and (([DateTime]::UtcNow - [DateTime]::Parse($run.startedAt).ToUniversalTime()).TotalMinutes -lt $runMaxMin)) { gh run cancel $env:GITHUB_RUN_ID --repo "$env:GITHUB_REPOSITORY"; Start-Sleep -Seconds 60; exit 1 } } }
+          }
 
       # ── Caches: restore everything, save everything ──────────────────────────
       # Go modules + build cache are handled by setup-go below (cache: true).
@@ -248,7 +262,7 @@ jobs:
 
       # Save before the 6h keep-alive loop so cancelled runs still persist caches.
       - name: Save tools cache
-        if: always()
+        if: ${{ always() && matrix.node == needs.prepare.outputs.leader }}
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
@@ -305,7 +319,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
-          name: tunnel-url
+          name: tunnel-url-${{ matrix.node }}
           path: ${{ env.REPO_DIR }}\tunnel-url.txt
           if-no-files-found: ignore
 
@@ -350,3 +364,28 @@ jobs:
             $body = @{ embeds = @($embed) } | ConvertTo-Json -Depth 4
             Invoke-RestMethod -Uri $hook -Method Post -ContentType 'application/json' -Body $body -ErrorAction SilentlyContinue
           }
+
+  # Dispatch the next recorder session exactly ONCE after all matrix recorders
+  # finish. The workflow concurrency group queues it behind this run and starts
+  # it when the whole batch completes.
+  schedule-next:
+    needs: [prepare, rdp]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Schedule next recorder session
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODES: ${{ needs.prepare.outputs.nodes }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh workflow run secure-rdp.yml                  --repo "$GITHUB_REPOSITORY"                  --ref "${GITHUB_REF_NAME:-main}"                  -f triggered_by=self-chain                  -f nodes="$NODES"; then
+              echo "Next recorder session queued"
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          echo "::warning::could not schedule next recorder session; node-watchman will re-dispatch"
+          exit 0

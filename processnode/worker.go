@@ -854,7 +854,7 @@ func maintenanceLoop(ctx context.Context, client *database.Client, cfg *Config) 
 		if n, err := client.RequeueExhaustedProcessingJobs(cfg.MaxAttempts, cfg.RecoverAfter); err != nil {
 			cfg.Logger.Warn("[%s] maintenance requeue: %v", cfg.NodeID, err)
 		} else if n > 0 {
-			msg := fmt.Sprintf("node-6 auto-reopened %d failed job(s) (exhausted retries, transient errors)", n)
+			msg := fmt.Sprintf("%s auto-reopened %d failed job(s) (exhausted retries, transient errors)", cfg.NodeID, n)
 			cfg.Logger.Info("[%s] maintenance: %s", cfg.NodeID, msg)
 			sendAlert(cfg, msg)
 		}
@@ -866,7 +866,7 @@ func maintenanceLoop(ctx context.Context, client *database.Client, cfg *Config) 
 		cfg.Logger.Info("[%s] queue: pending=%d processing=%d failed=%d done=%d", cfg.NodeID, p, pr, f, d)
 		if cfg.BacklogAlert > 0 && p >= cfg.BacklogAlert && time.Since(lastBacklogAlert) > time.Hour {
 			lastBacklogAlert = time.Now()
-			sendAlert(cfg, fmt.Sprintf("node-6 processing backlog: %d pending, %d processing, %d failed", p, pr, f))
+			sendAlert(cfg, fmt.Sprintf("%s processing backlog: %d pending, %d processing, %d failed", cfg.NodeID, p, pr, f))
 		}
 	}
 	run()

@@ -84,8 +84,10 @@ func detectPoolMode() string {
 }
 
 // detectNodeID auto-detects the node identity using a priority chain:
-// 1. NODE_ID env var (explicit)
-// 2. GITHUB_REPOSITORY env var (set by GitHub Actions)
+// 1. NODE_ID env var (explicit; REQUIRED in GitHub Actions matrix jobs)
+// 2. GITHUB_REPOSITORY env var — ONLY for legacy per-node repos whose repo
+//    name starts with node- (a single fleet repo like chuglii-backend would
+//    otherwise make every matrix job report the same node id)
 // 3. os.Hostname() (VPS / local)
 // 4. Random fallback (defensive)
 func detectNodeID() string {
@@ -94,12 +96,25 @@ func detectNodeID() string {
 	if id := strings.TrimSpace(os.Getenv("NODE_ID")); id != "" && id != "-" {
 		return id
 	}
+	if os.Getenv("GITHUB_ACTIONS") == "true" {
+		// Single-repo matrix jobs share GITHUB_REPOSITORY; without an explicit
+		// NODE_ID every job would claim the same nodes row and record duplicate
+		// channels. Fail fast instead of silently corrupting the fleet.
+		fmt.Fprintln(os.Stderr, "[FATAL] NODE_ID is required in GitHub Actions — the matrix sets it per job (e.g. NODE_ID: ${{ matrix.node }})")
+		os.Exit(2)
+	}
 	if repo := os.Getenv("GITHUB_REPOSITORY"); repo != "" {
-		parts := strings.Split(repo, "-")
-		if len(parts) > 1 {
-			return parts[len(parts)-1]
+		base := repo
+		if i := strings.LastIndex(repo, "/"); i >= 0 {
+			base = repo[i+1:]
 		}
-		return strings.ReplaceAll(repo, "/", "-")
+		if strings.HasPrefix(base, "node-") {
+			parts := strings.Split(base, "-")
+			if len(parts) > 1 {
+				return parts[len(parts)-1]
+			}
+			return base
+		}
 	}
 	if host, err := os.Hostname(); err == nil && host != "" {
 		return host

@@ -284,7 +284,7 @@ function Update-NodeWebUrl {
   # UPSERT the node row (POST + on_conflict=node_id) so web_url lands even if the
   # Go DVR (which only self-registers in coordinator mode) hasn't created the row
   # yet. A PATCH on a non-existent row is a silent no-op (HTTP 200, 0 rows updated).
-  $instanceLabel = if (-not [string]::IsNullOrWhiteSpace($env:INSTANCE_LABEL)) { $env:INSTANCE_LABEL } else { $env:GITHUB_RUN_ID }
+  $instanceLabel = if (-not [string]::IsNullOrWhiteSpace($env:INSTANCE_LABEL)) { $env:INSTANCE_LABEL } elseif (-not [string]::IsNullOrWhiteSpace($env:NODE_ID)) { "$($env:GITHUB_RUN_ID)-$($env:NODE_ID)" } else { $env:GITHUB_RUN_ID }
   $payload = @{
     node_id        = $nodeId
     web_url        = $url
@@ -653,8 +653,7 @@ while ($true) {
           try { $dvr.WaitForExit(5000) } catch {}
           try { if ($tun) { $tun.Kill() } } catch {}
           Clear-NodeStatus -NodeId $myNodeId -Status "offline"
-          Write-Host "(FATAL) Dispatching fresh run..."; $null = [System.Console]::Out.Flush()
-          gh workflow run secure-rdp.yml --repo $env:GITHUB_REPOSITORY --ref $env:GITHUB_REF_NAME 2>$null
+          Write-Host "(FATAL) Exiting this job — schedule-next will dispatch the next session batch"; $null = [System.Console]::Out.Flush()
           exit 1
         }
       } else {
@@ -806,40 +805,37 @@ while ($true) {
   #     cancel every newer in_progress duplicate;
   #   - if THIS run is a newer duplicate and the oldest may still be alive
   #     (inside SESSION_RUN_MAX_MIN, the job's own timeout), cancel ourselves.
-  if (-not $lastRunSweep) { $lastRunSweep = -301 }
-  if ($elapsed - $lastRunSweep -ge 300) {
-    $lastRunSweep = $elapsed
-    try {
-      $rr = gh run list --workflow secure-rdp.yml --repo "$env:GITHUB_REPOSITORY" --limit 20 --json databaseId,status,startedAt 2>$null | ConvertFrom-Json
-      if ($rr) {
-        foreach ($rq in $rr) {
-          if ($rq.databaseId -eq $env:GITHUB_RUN_ID) { continue }
-          if ($rq.status -eq 'queued' -or $rq.status -eq 'pending' -or $rq.status -eq 'waiting') {
-            Write-Host "(ARBITER) Cancelling $($rq.status) run $($rq.databaseId)"; $null = [System.Console]::Out.Flush()
-            gh run cancel $rq.databaseId --repo "$env:GITHUB_REPOSITORY" 2>$null
-          }
-        }
-        $inProgress = @($rr | Where-Object { $_.status -eq 'in_progress' -and $_.startedAt })
-        if ($inProgress.Count -gt 1) {
-          $oldest = ($inProgress | Sort-Object { [DateTime]::Parse($_.startedAt) } | Select-Object -First 1)
-          foreach ($rip in $inProgress) {
-            if ($rip.databaseId -eq $oldest.databaseId -or $rip.databaseId -eq $env:GITHUB_RUN_ID) { continue }
-            Write-Host "(ARBITER) Duplicate in_progress run $($rip.databaseId) — cancelling"; $null = [System.Console]::Out.Flush()
-            gh run cancel $rip.databaseId --repo "$env:GITHUB_REPOSITORY" 2>$null
-          }
-          # This run is a duplicate (an older run is still recording).
-          $myStart = $rr | Where-Object { $_.databaseId -eq $env:GITHUB_RUN_ID } | Select-Object -First 1
-          if ($myStart -and $myStart.startedAt) {
-            $oldestAgeMin = ([DateTime]::UtcNow - [DateTime]::Parse($oldest.startedAt).ToUniversalTime()).TotalMinutes
-            $myIsOldest = ($myStart.databaseId -eq $oldest.databaseId)
-            if (-not $myIsOldest -and $oldestAgeMin -lt $sessionRunMaxMin) {
-              Write-Host "(ARBITER) Older run $($oldest.databaseId) still recording (${oldestAgeMin}m) — cancelling self"; $null = [System.Console]::Out.Flush()
-              gh run cancel $env:GITHUB_RUN_ID --repo "$env:GITHUB_REPOSITORY" 2>$null
+  # Single-repo matrix: workflow-level concurrency guarantees one recorder run
+  # at a time, so never cancel queued runs (they are the legitimate next batch).
+  # Only the matrix leader checks for a duplicate in_progress run as a backstop.
+  if ($env:NODE_IS_LEADER -eq 'true') {
+    if (-not $lastRunSweep) { $lastRunSweep = -301 }
+    if ($elapsed - $lastRunSweep -ge 300) {
+      $lastRunSweep = $elapsed
+      try {
+        $rr = gh run list --workflow secure-rdp.yml --repo "$env:GITHUB_REPOSITORY" --limit 20 --json databaseId,status,startedAt 2>$null | ConvertFrom-Json
+        if ($rr) {
+          $inProgress = @($rr | Where-Object { $_.status -eq 'in_progress' -and $_.startedAt })
+          if ($inProgress.Count -gt 1) {
+            $oldest = ($inProgress | Sort-Object { [DateTime]::Parse($_.startedAt) } | Select-Object -First 1)
+            foreach ($rip in $inProgress) {
+              if ($rip.databaseId -eq $oldest.databaseId -or $rip.databaseId -eq $env:GITHUB_RUN_ID) { continue }
+              Write-Host "(ARBITER) Duplicate in_progress run $($rip.databaseId) — cancelling"; $null = [System.Console]::Out.Flush()
+              gh run cancel $rip.databaseId --repo "$env:GITHUB_REPOSITORY" 2>$null
+            }
+            $myStart = $rr | Where-Object { $_.databaseId -eq $env:GITHUB_RUN_ID } | Select-Object -First 1
+            if ($myStart -and $myStart.startedAt) {
+              $oldestAgeMin = ([DateTime]::UtcNow - [DateTime]::Parse($oldest.startedAt).ToUniversalTime()).TotalMinutes
+              $myIsOldest = ($myStart.databaseId -eq $oldest.databaseId)
+              if (-not $myIsOldest -and $oldestAgeMin -lt $sessionRunMaxMin) {
+                Write-Host "(ARBITER) Older run $($oldest.databaseId) still recording (${oldestAgeMin}m) — cancelling self"; $null = [System.Console]::Out.Flush()
+                gh run cancel $env:GITHUB_RUN_ID --repo "$env:GITHUB_REPOSITORY" 2>$null
+              }
             }
           }
         }
-      }
-    } catch {}
+      } catch {}
+    }
   }
 
   Start-Sleep -Seconds $sleepSecs
@@ -859,4 +855,4 @@ if (Test-Path $uploadFlag) { Remove-Item $uploadFlag -Force }
 # vanished tunnel (Error 1033) during the handoff; the next run re-upserts with
 # its fresh URL. Same cleanup the dark-run bailout path performs.
 Clear-NodeStatus -NodeId $myNodeId -Status "offline"
-gh workflow run secure-rdp.yml --repo $env:GITHUB_REPOSITORY --ref $env:GITHUB_REF_NAME
+Write-Host "(OK) Handoff complete — the workflow schedule-next job dispatches the next recorder batch."

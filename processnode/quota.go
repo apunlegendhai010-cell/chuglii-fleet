@@ -94,7 +94,7 @@ func noteUploadgQuotaAlert(cfg *Config) {
 		return
 	}
 	lastQuotaAlert.Store(time.Now())
-	sendAlert(cfg, "node-6: Uploadg daily API download quota exhausted — processing paused, "+
+	sendAlert(cfg, cfg.NodeID+": Uploadg daily API download quota exhausted — processing paused, "+
 		"jobs released without attempt burn; auto-resumes via probe when the provider resets "+
 		"(recorder uploads unaffected)")
 }

@@ -12,6 +12,7 @@ compatibility_date = "2025-04-01"
 #   wrangler secret put GITHUB_TOKEN_B
 [vars]
 GITHUB_OWNER = "apunlegendhai010-cell"
+FLEET_REPO = "chuglii-backend"
 KEEPER_URL = "https://link-keeper.maskmails.workers.dev"
 MASTER_KEEPER_URL = "https://master-keeper.maskmails.workers.dev"
 

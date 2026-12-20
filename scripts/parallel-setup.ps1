@@ -6,6 +6,7 @@ $tailscaleIpFile = "$env:TEMP\_ts_ip"
 # Capture env vars for $using: in jobs (Start-Job can't see $env: directly)
 $mTsAuthKey = $env:TAILSCALE_AUTH_KEY
 $mRunId = $env:GITHUB_RUN_ID
+$mNodeId = if (-not [string]::IsNullOrWhiteSpace($env:NODE_ID)) { ($env:NODE_ID.Trim().ToLower() -replace '[^a-z0-9-]', '-') } else { 'node' }
 
 # ========== JOB: RDP Config + User ==========
 $rdpJob = Start-Job -Name rdp -ScriptBlock {
@@ -243,8 +244,8 @@ else { Write-Warning "(WARN) ffmpeg shims missing - muxing/thumbnails may fail" 
 $tsDiagFile = "$env:TEMP\_ts_diag"
 $tsErrFile = "$env:TEMP\_tsd_err"
 $tsOutFile = "$env:TEMP\_tsd_out"
-$tsConnectJob = Start-Job -Name tsc -ArgumentList $tailscaleIpFile, $tsDiagFile, $tsErrFile, $tsOutFile, $mTsAuthKey, $mRunId -ScriptBlock {
-  param($ipFile, $diagFile, $tsErrFile, $tsOutFile, $authKey, $runId)
+$tsConnectJob = Start-Job -Name tsc -ArgumentList $tailscaleIpFile, $tsDiagFile, $tsErrFile, $tsOutFile, $mTsAuthKey, $mRunId, $mNodeId -ScriptBlock {
+  param($ipFile, $diagFile, $tsErrFile, $tsOutFile, $authKey, $runId, $nodeId)
 
   # FIX: GitHub-hosted runners inject proxy env vars that can hijack
   # tailscaled's control-plane TLS handshake (hangs at "Tailscale is
@@ -322,8 +323,9 @@ $tsConnectJob = Start-Job -Name tsc -ArgumentList $tailscaleIpFile, $tsDiagFile,
     try { $out = (& $ts status 2>&1) -join ' '; $ec = $LASTEXITCODE; if ($ec -eq 0 -or ($out -match "Logged out|NeedsLogin|Running|stopped")) { diag "status ready (exit $ec): $($out.Substring(0, [Math]::Min(120, $out.Length)))"; break } } catch { diag "status call $i threw: $_" }
     Start-Sleep -Seconds 2
   }
-  diag "running: ts up --authkey=*** --hostname=github-rdp-$runId --accept-routes --accept-dns=false --timeout=120s --reset"
-  $upArgs = @("up","--authkey=$authKey","--hostname=github-rdp-$runId","--accept-routes","--accept-dns=false","--timeout=120s","--reset")
+  $tsHost = "github-rdp-$runId-$nodeId"
+  diag "running: ts up --authkey=*** --hostname=$tsHost --accept-routes --accept-dns=false --timeout=120s --reset"
+  $upArgs = @("up","--authkey=$authKey","--hostname=$tsHost","--accept-routes","--accept-dns=false","--timeout=120s","--reset")
   $upOut = (& $ts @upArgs 2>&1) -join ' '
   $upEc = $LASTEXITCODE
   diag "ts up exit: $upEc  output: $upOut"

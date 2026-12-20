@@ -8,7 +8,7 @@ $m = [math]::Floor(($dur % 3600) / 60)
 $s = $dur % 60
 $code = if ($env:PROCESSOR_EXIT_CODE) { $env:PROCESSOR_EXIT_CODE } else { 'n/a' }
 $sha = if ($env:GITHUB_SHA) { $env:GITHUB_SHA.Substring(0, 7) } else { 'unknown' }
-$node = if ($env:NODE_ID) { $env:NODE_ID } else { 'node-6' }
+$node = if ($env:NODE_ID) { $env:NODE_ID } else { 'processor' }
 $trigger = if ($env:TRIGGERED_BY) { $env:TRIGGERED_BY } else { 'manual' }
 $md = @(
   '### Processor session summary',
