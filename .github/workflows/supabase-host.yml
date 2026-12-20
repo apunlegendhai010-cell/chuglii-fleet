@@ -625,8 +625,10 @@ jobs:
           fi
 
           # The HF copy becomes the working archive when nothing else landed.
+          MOVED_HF=0
           if [ ! -f ./supabase-state.tar.zst ] && [ -f ./supabase-state.tar.zst.hf ]; then
             mv -f ./supabase-state.tar.zst.hf ./supabase-state.tar.zst
+            MOVED_HF=1
           fi
 
           if [ ! -f ./supabase-state.tar.zst ] && [ "${GITHUB_RUN_NUMBER:-0}" -gt 1 ]; then
@@ -637,21 +639,30 @@ jobs:
           if [ -f ./supabase-state.tar.zst ]; then
             echo " State archive found  restoring databases, roles, Redis, functions, snippets, settings, and pgsodium key..."
 
-            LOCAL_TS="$(tar -xf ./supabase-state.tar.zst -O state-ts 2>/dev/null | tr -dc '0-9' | head -1)"
-            LOCAL_TS="${LOCAL_TS:-0}"
+            if [ "$MOVED_HF" -eq 1 ] && [ "${HF_TS:-0}" -gt 0 ] 2>/dev/null; then
+              # The archive we are using IS the HF copy — reuse its timestamp
+              # instead of decompressing the whole 250MB archive a second time.
+              LOCAL_TS="$HF_TS"
+            else
+              LOCAL_TS="$(tar -xf ./supabase-state.tar.zst -O state-ts 2>/dev/null | tr -dc '0-9' | head -1)"
+              LOCAL_TS="${LOCAL_TS:-0}"
+            fi
 
+            # HF is the primary mirror and the archive above already came from
+            # it when present; do NOT download the 250MB GitHub Release asset
+            # just to compare timestamps (it used to cost minutes every boot).
             GH_TS=0
             if [ "$GH_DOWNLOADED" -eq 1 ]; then
               GH_TS="$LOCAL_TS"
-            elif [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
-              if GH_TOKEN="${GH_TOKEN:-$GITHUB_TOKEN}" gh release download live-backup -p "supabase-state.tar.zst" -O ./supabase-state.tar.zst.gh 2>/dev/null && [ -s ./supabase-state.tar.zst.gh ]; then
-                GH_TS="$(tar -xf ./supabase-state.tar.zst.gh -O state-ts 2>/dev/null | tr -dc '0-9' | head -1)"
-                GH_TS="${GH_TS:-0}"
-              fi
             fi
 
-            KV_TS="$(bash utils/cloudflare-backup.sh manifest 2>/dev/null | tr -dc '0-9' | head -1 || echo 0)"
-            KV_TS="${KV_TS:-0}"
+            # Cloudflare KV mirror is gated off by default (CF_PUSH_ENABLED=1
+            # re-enables); skip the manifest call unless it is enabled.
+            KV_TS=0
+            if [ "${CF_PUSH_ENABLED:-0}" = "1" ]; then
+              KV_TS="$(bash utils/cloudflare-backup.sh manifest 2>/dev/null | tr -dc '0-9' | head -1 || echo 0)"
+              KV_TS="${KV_TS:-0}"
+            fi
 
             echo "  🔍 Available backups: local ts=$LOCAL_TS | Hugging Face ts=$HF_TS | GitHub Release ts=$GH_TS | Cloudflare KV ts=$KV_TS"
 

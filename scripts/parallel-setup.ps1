@@ -7,6 +7,8 @@ $tailscaleIpFile = "$env:TEMP\_ts_ip"
 $mTsAuthKey = $env:TAILSCALE_AUTH_KEY
 $mRunId = $env:GITHUB_RUN_ID
 $mNodeId = if (-not [string]::IsNullOrWhiteSpace($env:NODE_ID)) { ($env:NODE_ID.Trim().ToLower() -replace '[^a-z0-9-]', '-') } else { 'node' }
+$mTsEnabled = (-not [string]::IsNullOrWhiteSpace($mTsAuthKey)) -and ($mTsAuthKey.Trim() -match '^tskey-')
+if (-not $mTsEnabled) { Write-Host "[TAILSCALE] disabled/skipped (no valid TAILSCALE_AUTH_KEY) — RDP Tailscale tunnel unavailable" }
 
 # ========== JOB: RDP Config + User ==========
 $rdpJob = Start-Job -Name rdp -ScriptBlock {
@@ -28,7 +30,7 @@ $rdpJob = Start-Job -Name rdp -ScriptBlock {
 } -ArgumentList $rdpPassFile
 
 # ========== JOB: Tailscale Install (cached MSI, skip if already installed) ==========
-$tsInstallJob = Start-Job -Name tsi -ScriptBlock {
+$tsInstallJob = if ($mTsEnabled) { Start-Job -Name tsi -ScriptBlock {
   $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
   $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
   if ($svc -and (Test-Path $tsExe)) {
@@ -68,7 +70,7 @@ $tsInstallJob = Start-Job -Name tsi -ScriptBlock {
   } else {
     Write-Warning "[TAILSCALE] WARN: no Tailscale service after install"
   }
-}
+} } else { Start-Job -Name tsi -ScriptBlock { Write-Host "[TAILSCALE] skipped (missing/invalid TAILSCALE_AUTH_KEY)" } }
 
 # ========== JOB: FFmpeg Install (cached by choco) ==========
 $ffJob = Start-Job -Name ffmpeg -ScriptBlock {
@@ -247,6 +249,10 @@ $tsOutFile = "$env:TEMP\_tsd_out"
 $tsConnectJob = Start-Job -Name tsc -ArgumentList $tailscaleIpFile, $tsDiagFile, $tsErrFile, $tsOutFile, $mTsAuthKey, $mRunId, $mNodeId -ScriptBlock {
   param($ipFile, $diagFile, $tsErrFile, $tsOutFile, $authKey, $runId, $nodeId)
 
+  # Missing/invalid auth key: return immediately instead of waiting out the
+  # TS timeout + userspace fallback on every recorder boot.
+  if ([string]::IsNullOrWhiteSpace($authKey) -or $authKey.Trim() -notmatch '^tskey-') { return }
+
   # FIX: GitHub-hosted runners inject proxy env vars that can hijack
   # tailscaled's control-plane TLS handshake (hangs at "Tailscale is
   # starting", exactly the symptom seen on every run). Strip them like the
@@ -324,8 +330,8 @@ $tsConnectJob = Start-Job -Name tsc -ArgumentList $tailscaleIpFile, $tsDiagFile,
     Start-Sleep -Seconds 2
   }
   $tsHost = "github-rdp-$runId-$nodeId"
-  diag "running: ts up --authkey=*** --hostname=$tsHost --accept-routes --accept-dns=false --timeout=120s --reset"
-  $upArgs = @("up","--authkey=$authKey","--hostname=$tsHost","--accept-routes","--accept-dns=false","--timeout=120s","--reset")
+  diag "running: ts up --authkey=*** --hostname=$tsHost --accept-routes --accept-dns=false --timeout=20s --reset"
+  $upArgs = @("up","--authkey=$authKey","--hostname=$tsHost","--accept-routes","--accept-dns=false","--timeout=20s","--reset")
   $upOut = (& $ts @upArgs 2>&1) -join ' '
   $upEc = $LASTEXITCODE
   diag "ts up exit: $upEc  output: $upOut"
@@ -519,7 +525,7 @@ if (-not [string]::IsNullOrWhiteSpace($env:SUPABASE_URL)) {
 # ========== WAIT for TS Connect + Cloudflared (parallel with builds + .env) ==========
 Write-Host "[MAIN] Waiting for Tailscale connect + cloudflared..."; $null = [System.Console]::Out.Flush()
 $null = $stJob | Wait-Job -Timeout 60
-$null = $tsConnectJob | Wait-Job -Timeout 400
+$null = $tsConnectJob | Wait-Job -Timeout 45
 $tsIp = Receive-Job $tsConnectJob -ErrorAction SilentlyContinue
 if (Test-Path $tailscaleIpFile) { $tsIp = Get-Content $tailscaleIpFile; echo "TAILSCALE_IP=$tsIp" >> $env:GITHUB_ENV; Write-Host "(OK) Tailscale: $tsIp" } else { Write-Warning "(TS) No Tailscale IP"; if (Test-Path $tsDiagFile) { Get-Content $tsDiagFile | ForEach-Object { Write-Host "(TS) $_" } } }
 Receive-Job $stJob -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }

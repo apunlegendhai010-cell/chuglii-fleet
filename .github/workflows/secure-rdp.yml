@@ -279,6 +279,27 @@ jobs:
       # DNS fix + pip/playwright deps + pinned Chrome 146 run in PARALLEL
       # background jobs (prepare-cookies.ps1), then cookie_grabber.py mints a
       # fresh IP-bound cf_clearance before the DVR starts.
+      # Fleet startup: Supabase boots concurrently inside this same fleet run.
+      # Wait briefly so cookies/config/DVR start against a live DB instead of
+      # hitting HTTP 530 during the first minutes.
+      - name: Wait for Supabase
+        shell: pwsh
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+        run: |
+          $base = "$env:SUPABASE_URL".Trim().TrimEnd('/')
+          if (-not $base) { Write-Host "SUPABASE_URL not set - skipping wait"; exit 0 }
+          if ($base -notmatch '^https?://') { $base = "https://$base" }
+          $url = "$base/rest/v1/"
+          for ($i = 1; $i -le 100; $i++) {
+            try {
+              $code = & curl.exe -s -o NUL -w "%{http_code}" --max-time 5 $url 2>$null
+              if ("$code" -match '^[24]\d\d$') { Write-Host "Supabase reachable (HTTP $code) after $($i-1)x3s"; exit 0 }
+            } catch {}
+            Start-Sleep -Seconds 3
+          }
+          Write-Host "::warning::Supabase not reachable after 5 minutes - continuing"
+
       - name: Prepare cookies (parallel)
         if: always()
         continue-on-error: true

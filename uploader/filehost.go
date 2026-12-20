@@ -1117,6 +1117,14 @@ func (u *FileHostUploader) completeChunkedUpload(
 			}
 			continue
 		}
+		// Concurrent/retried complete calls can hit "This upload is already
+		// being finished" while the server is still assembling chunks; give it
+		// a moment and retry the complete request instead of failing outright.
+		if resp.StatusCode == http.StatusConflict && round < 2 &&
+			strings.Contains(strings.ToLower(string(bodyBytes)), "already being finished") {
+			time.Sleep(fileHostRetryWait(round+1, resp.Header.Get("Retry-After")))
+			continue
+		}
 
 		if resp.StatusCode >= 400 || completeResp.Status != "ok" {
 			return "", fileHostParseChunkError("complete chunked upload", resp.StatusCode, bodyBytes, resp.Header)

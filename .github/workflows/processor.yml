@@ -108,14 +108,14 @@ jobs:
       # ── caches + toolchains ──────────────────────────────────────────────
       - name: 'Cache · Go modules'
         id: cache-gomod
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: C:/Users/runneradmin/go/pkg/mod
           key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
 
       - name: 'Cache · Go build'
         id: cache-gobuild
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .gocache
           key: go-build-${{ runner.os }}-${{ hashFiles('go.sum', '**/*.go') }}
@@ -129,7 +129,7 @@ jobs:
 
       - name: 'Cache · FFmpeg'
         id: cache-ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: C:/ffmpeg-bin
           key: ffmpeg-win64-real-v2
@@ -140,7 +140,7 @@ jobs:
 
       - name: 'Cache · save FFmpeg'
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: C:/ffmpeg-bin
           key: ffmpeg-win64-real-v2
@@ -154,14 +154,14 @@ jobs:
 
       - name: 'Cache · save Go modules'
         if: steps.cache-gomod.outputs.cache-hit != 'true' && matrix.node == needs.prepare.outputs.leader
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: C:/Users/runneradmin/go/pkg/mod
           key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
 
       - name: 'Cache · save Go build'
         if: steps.cache-gobuild.outputs.cache-hit != 'true' && matrix.node == needs.prepare.outputs.leader
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .gocache
           key: go-build-${{ runner.os }}-${{ hashFiles('go.sum', '**/*.go') }}
@@ -175,7 +175,7 @@ jobs:
       # that repeat cost. Rolling key: cache entries are immutable, so each run
       # writes a new entry and restore-keys picks the newest.
       - name: 'Cache · master archive'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: D:/videos/cache
           key: processor-masters-${{ runner.os }}-${{ matrix.node }}-${{ github.run_id }}
@@ -184,6 +184,27 @@ jobs:
             processor-masters-${{ runner.os }}-
 
       # ── run ──────────────────────────────────────────────────────────────
+      # Fleet startup: Supabase boots concurrently inside this same fleet run.
+      # Wait briefly so the processor starts against a live DB instead of
+      # hitting HTTP 530 during the first minutes.
+      - name: Wait for Supabase
+        shell: pwsh
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+        run: |
+          $base = "$env:SUPABASE_URL".Trim().TrimEnd('/')
+          if (-not $base) { Write-Host "SUPABASE_URL not set - skipping wait"; exit 0 }
+          if ($base -notmatch '^https?://') { $base = "https://$base" }
+          $url = "$base/rest/v1/"
+          for ($i = 1; $i -le 100; $i++) {
+            try {
+              $code = & curl.exe -s -o NUL -w "%{http_code}" --max-time 5 $url 2>$null
+              if ("$code" -match '^[24]\d\d$') { Write-Host "Supabase reachable (HTTP $code) after $($i-1)x3s"; exit 0 }
+            } catch {}
+            Start-Sleep -Seconds 3
+          }
+          Write-Host "::warning::Supabase not reachable after 5 minutes - continuing"
+
       - name: 'Run · processing node'
         shell: pwsh
         env:
@@ -260,7 +281,7 @@ jobs:
         # Bounded: a multi-GB cache upload used to stall the run (and the next
         # session queued behind it) for many minutes after the session ended.
         timeout-minutes: 8
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: D:/videos/cache
           key: processor-masters-${{ runner.os }}-${{ matrix.node }}-${{ github.run_id }}

@@ -273,27 +273,19 @@ func (c *Client) RequeueExhaustedProcessingJobs(maxAttempts int, olderThan time.
 }
 
 // GetProcessingQueueStats returns counts per queue status for heartbeat /
-// backlog monitoring.
+// backlog monitoring. Uses exact count headers per status: a plain select is
+// capped at PostgREST's 1000-row default, which made done=1000 permanently.
 func (c *Client) GetProcessingQueueStats() (pending, processing, failed, done int, err error) {
-	type row struct {
-		Status string `json:"status"`
-	}
-	var rows []row
-	if err = c.get("/processing_queue?select=status&limit=5000", &rows); err != nil {
+	if pending, err = c.countRows("/processing_queue?status=eq.pending"); err != nil {
 		return
 	}
-	for _, r := range rows {
-		switch r.Status {
-		case "pending":
-			pending++
-		case "processing":
-			processing++
-		case "failed":
-			failed++
-		case "done":
-			done++
-		}
+	if processing, err = c.countRows("/processing_queue?status=eq.processing"); err != nil {
+		return
 	}
+	if failed, err = c.countRows("/processing_queue?status=eq.failed"); err != nil {
+		return
+	}
+	done, err = c.countRows("/processing_queue?status=eq.done")
 	return
 }
 
