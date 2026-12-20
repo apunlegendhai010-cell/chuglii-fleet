@@ -34,7 +34,7 @@ if [ -z "${GITHUB_TOKEN}" ]; then
   exit 0
 fi
 
-export KEEP="${KEEP:-5}"
+export KEEP="${KEEP:-1}"
 export DOCKER_KEEP="${DOCKER_KEEP:-2}"
 API="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/caches"
 
@@ -94,5 +94,5 @@ print("\n".join(str(c["id"]) for c in entries[keep:]))
 }
 
 prune "supabase-db-" "$KEEP"
-prune "supabase-pgdata-" 2
+prune "supabase-pgdata-" 1
 prune "docker-images-" "$DOCKER_KEEP"

@@ -106,6 +106,13 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_REPO: ${{ vars.HF_REPO || secrets.HF_REPO }}
         run: |
+          # Kick off Docker image pulls in the background immediately: they
+          # overlap the HF download + state extract/config steps below, and the
+          # "Start containers + restore DB" step waits for /tmp/docker-pull.exit.
+          if [ ! -f /tmp/docker-pull.exit ]; then
+            rm -f /tmp/docker-pull.exit
+            ( cd "$SUPABASE_DIR" && docker compose pull > /tmp/docker-pull.log 2>&1; echo $? > /tmp/docker-pull.exit ) &
+          fi
           if [ -z "$HF_TOKEN" ] || [ -z "$HF_REPO" ]; then
             echo "HF backup not configured — starting from whatever the cache step restored"
             exit 0
@@ -944,6 +951,26 @@ jobs:
         run: |
           cd "$SUPABASE_DIR"
 
+          # Wait for the background Docker image pull started in the HF-restore
+          # step (overlaps image pull with HF download + config + state restore).
+          if [ ! -f /tmp/docker-pull.exit ]; then
+            echo "Waiting for background Docker image pull..."
+            for i in $(seq 1 240); do
+              [ -f /tmp/docker-pull.exit ] && break
+              sleep 1
+            done
+          fi
+          if [ -f /tmp/docker-pull.exit ]; then
+            rc=$(cat /tmp/docker-pull.exit 2>/dev/null || echo 1)
+            if [ "$rc" != "0" ]; then
+              echo "::warning::background docker pull failed (rc=$rc) — retrying"
+              docker compose pull 2>&1 | tail -5
+            fi
+          else
+            echo "::warning::background pull marker missing — pulling now"
+            docker compose pull 2>&1 | tail -5
+          fi
+
           # Keep application connections away while the database is restored.
           STATUS_FILE=$(mktemp)
           echo 0 > "$STATUS_FILE"
@@ -1514,7 +1541,11 @@ jobs:
            docker compose up -d || true
           echo "Database restore complete; all Supabase services are starting..."
 
-          sleep 15
+          KONG_WAIT_OK=0
+          for i in $(seq 1 12); do
+            if curl -s -o /dev/null --max-time 2 http://localhost:8000; then KONG_WAIT_OK=1; break; fi
+            sleep 2
+          done
           echo "=== KONG LOGS ==="
           docker compose logs kong 2>&1 | tail -50 || true
           echo "=== KONG STATUS ==="
@@ -1526,16 +1557,15 @@ jobs:
           echo "   Restarting supavisor after DB restore..."
           docker compose restart supavisor > /dev/null 2>&1 || echo "    pooler restart signal failed"
           POOLER_READY=0
-          for i in $(seq 1 12); do
-            sleep 5
+          for i in $(seq 1 36); do
+            sleep 2
             STATUS=$(docker compose ps supavisor --format json 2>/dev/null | grep -o '"Health":"[^"]*"' | cut -d'"' -f4 || true)
             STATE=$(docker compose ps supavisor --format json 2>/dev/null | grep -o '"State":"[^"]*"' | cut -d'"' -f4 || true)
             if [ "$STATE" = "running" ] && [ "$STATUS" = "healthy" ]; then
-              echo "   supavisor healthy after ${i}x5s"
+              echo "   supavisor healthy after ${i}x2s"
               POOLER_READY=1
               break
-            elif [ "$i" -eq 6 ] && [ "$POOLER_READY" -eq 0 ]; then
-              # Give it one more restart at 30s if still not healthy
+            elif [ "$i" -eq 15 ] && [ "$POOLER_READY" -eq 0 ]; then
               echo "   supavisor still starting  second restart at 30s..."
               docker compose restart supavisor > /dev/null 2>&1 || true
             fi
@@ -2129,9 +2159,12 @@ jobs:
       # dump snapshot; the dump-based path is the universal fallback.
       - name:  Save PGDATA snapshot to GitHub Actions cache
         id: pgdata-cache-save
-        # Disabled in the single-repo fleet: HF backup is primary and the repo's
-        # 10 GB Actions cache quota is shared with recorder/processor caches.
-        if: false
+        # ENABLED: the PGDATA fast path is what makes the next Supabase session
+        # go live in seconds instead of re-running a multi-minute pg_restore.
+        # The state-archive cache stays disabled (HF is primary), and
+        # prune-caches.sh keeps only the newest PGDATA entry so this uses a
+        # small bounded slice of the shared 10 GB repo cache.
+        if: ${{ always() && steps.final-snapshot.outputs.cache_ready == 'true' && hashFiles('infra/supabase/supabase-pgdata.tar.zst') != '' }}
         uses: actions/cache/save@v6
         with:
           path: infra/supabase/supabase-pgdata.tar.zst
