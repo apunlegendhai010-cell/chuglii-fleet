@@ -258,7 +258,13 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 		}
 		var err error
 		if job == nil {
-			job, err = client.ClaimNextProcessingJob(cfg.NodeID, cfg.MaxAttempts, cfg.RetryBackoff, quotaOutage)
+			// FRESH-FIRST: only worker 0 drains the backlog oldest-first; every
+			// other worker takes the NEWEST pending recording. FIFO on a 1,225-row
+			// backlog published 2-day-old recordings while today's sat at the tail
+			// — the site showed "last upload 6 h ago" (2026-12-20 04:00Z) even
+			// though the processor was busy the whole time.
+			newestFirst := quotaOutage || idx > 0
+			job, err = client.ClaimNextProcessingJob(cfg.NodeID, cfg.MaxAttempts, cfg.RetryBackoff, newestFirst)
 		}
 		if err != nil {
 			cfg.Logger.Warn("[%s/w%d] claim job: %v", cfg.NodeID, idx, err)
