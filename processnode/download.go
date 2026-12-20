@@ -51,13 +51,12 @@ var downloadMasterURLs = []string{"MewPocket", "Origrid", "Uploadg"}
 // While the Uploadg download-quota breaker is armed the order flips, because
 // Uploadg would only answer 429.
 func downloadMasterOrder(links map[string]string) []string {
-	// GoFileMaster (the quota-free transfer tier) leads while the breaker is
-	// armed; while Uploadg is healthy it stays first because it is the permanent
-	// archive and by far the fastest path.
+	// While the Uploadg download-quota breaker is armed, try MewPocket first
+	// and fall back to GoFileMaster if both masters cannot serve it.
 	if _, armed := uploadgQuotaOutageActive(); armed {
-		return []string{"GoFileMaster", "MewPocket", "Origrid", "Uploadg"}
+		return []string{"MewPocket", "GoFileMaster", "Origrid", "Uploadg"}
 	}
-	return []string{"Uploadg", "GoFileMaster", "MewPocket", "Origrid"}
+	return []string{"Uploadg", "MewPocket", "GoFileMaster", "Origrid"}
 }
 
 // hasAnyHostLink reports whether any of the given hosts still has a master link.

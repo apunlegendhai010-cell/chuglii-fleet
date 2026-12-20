@@ -496,9 +496,9 @@ func TestArchiveWavesKeepExactlyOneCopy(t *testing.T) {
 
 	m := NewMastersUploader()
 
-	// Normal: Uploadg first, then the two transfer tiers as fallbacks.
+	// Normal: Uploadg first, then MewPocket, then GoFileMaster if both masters fail.
 	waves := m.ArchiveWaves(1<<30, false)
-	want := []string{"Uploadg", "GoFileMaster", "MewPocket"}
+	want := []string{"Uploadg", "MewPocket", "GoFileMaster"}
 	if len(waves) != len(want) {
 		t.Fatalf("normal waves = %v, want one wave per host %v", waves, want)
 	}
@@ -508,10 +508,10 @@ func TestArchiveWavesKeepExactlyOneCopy(t *testing.T) {
 		}
 	}
 
-	// Uploadg download-quota outage: GoFile (quota-free, resolvable) becomes the
-	// primary, MewPocket next, Uploadg last (uploads work, reads are refused).
+	// Uploadg download-quota outage: MewPocket first, GoFileMaster fallback if
+	// both masters cannot serve it, Uploadg last (uploads work, reads are refused).
 	waves = m.ArchiveWaves(1<<30, true)
-	outage := []string{"GoFileMaster", "MewPocket", "Uploadg"}
+	outage := []string{"MewPocket", "GoFileMaster", "Uploadg"}
 	if len(waves) != len(outage) {
 		t.Fatalf("outage waves = %v, want %v", waves, outage)
 	}

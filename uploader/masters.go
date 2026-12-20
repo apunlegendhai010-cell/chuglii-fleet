@@ -65,7 +65,7 @@ import (
 // master back (no download quota, Range/resume). Its links are master-only for
 // exactly the same reason Uploadg's are: /files/<name> is a download page, not
 // a player.
-var MasterHosts = []string{"Uploadg", "GoFileMaster", "MewPocket"}
+var MasterHosts = []string{"Uploadg", "MewPocket", "GoFileMaster"}
 
 // LegacyMasterHosts are retired archive-tier hosts. Never uploaded to
 // anymore, but their existing journal links remain master-only.
@@ -73,7 +73,7 @@ var LegacyMasterHosts = []string{"Origrid", "Hxfile", "FreeDL"}
 
 // masterJournalHosts are the fan-out hosts whose journal links must never
 // leak into playback upload_links.
-var masterJournalHosts = []string{"Uploadg", "GoFileMaster", "MewPocket"}
+var masterJournalHosts = []string{"Uploadg", "MewPocket", "GoFileMaster"}
 
 var masterHostSet = func() map[string]bool {
 	m := map[string]bool{}
@@ -259,13 +259,12 @@ func (m *MastersUploader) ArchiveWaves(size int64, uploadgBlocked bool) [][]stri
 	}
 
 	// Order matters and flips with the Uploadg download-quota breaker:
-	//   healthy : Uploadg (permanent archive, fast) -> GoFileMaster -> MewPocket
-	//   blocked : GoFileMaster (quota-free, readable, resolvable with the
-	//             generated website token) -> MewPocket (5 GiB, ~1 MB/s) ->
+	//   healthy : Uploadg (permanent archive) -> MewPocket -> GoFileMaster (last-resort fallback)
+	//   blocked : MewPocket -> GoFileMaster (both masters unavailable for reads) ->
 	//             Uploadg (uploads still work, downloads are refused)
-	order := []string{"Uploadg", "GoFileMaster", "MewPocket"}
+	order := []string{"Uploadg", "MewPocket", "GoFileMaster"}
 	if uploadgBlocked {
-		order = []string{"GoFileMaster", "MewPocket", "Uploadg"}
+		order = []string{"MewPocket", "GoFileMaster", "Uploadg"}
 	}
 	var waves [][]string
 	for _, h := range order {

@@ -243,8 +243,14 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 	probe, probeErr := probeMedia(probeCtx, rawPath)
 	cancel()
 	if probeErr != nil {
-		warnf("processing: ffprobe failed on raw master: %v — falling back to plain remux", probeErr)
-		return outPath, ffmpegProcess(ctx, rawPath, outPath, cfg, warnf)
+		warnf("processing: ffprobe failed on raw master: %v — falling back to remux with validation", probeErr)
+		if err := ffmpegProcess(ctx, rawPath, outPath, cfg, warnf); err != nil {
+			return outPath, err
+		}
+		if verr := validateMediaOutput(ctx, outPath, expectedDur); verr != nil {
+			return outPath, fmt.Errorf("remux after ffprobe failure invalid: %w", verr)
+		}
+		return outPath, nil
 	}
 	st0, _ := os.Stat(rawPath)
 	var rawSize int64

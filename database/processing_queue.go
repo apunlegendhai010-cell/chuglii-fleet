@@ -314,15 +314,9 @@ func (c *Client) GetMasterJournalLinks(filename string) (map[string]string, erro
 }
 
 // ReadableMasterFilenames returns recording filenames whose master archive sits
-// on a host OTHER than the one currently quota-blocked (today: MewPocket), newest
-// first, limited to a small candidate set.
-//
-// Why this exists: while the Uploadg daily download quota is exhausted, queue
-// order says nothing about what can actually be processed. 795 rows queued
-// newest-first are all Uploadg-only, so strict FIFO (or strict newest-first)
-// parks the handful of recordings whose master is readable. The processor asks
-// for these candidates first and claims one of them, so the archive tier that
-// works keeps draining while the blocked tier waits for its reset.
+// on a host OTHER than the one currently quota-blocked (MewPocket or
+// GoFileMaster), newest first, filtered to jobs that are actually pending in
+// processing_queue so completed/failed rows never crowd out readable work.
 func (c *Client) ReadableMasterFilenames(limit int) ([]string, error) {
 	if limit <= 0 {
 		limit = 200
@@ -331,18 +325,50 @@ func (c *Client) ReadableMasterFilenames(limit int) ([]string, error) {
 		Filename string `json:"filename"`
 	}
 	var rows []row
-	path := fmt.Sprintf("/upload_journal?select=filename&host=eq.MewPocket&status=eq.success&order=created_at.desc&limit=%d", limit)
+	path := fmt.Sprintf("/upload_journal?select=filename&host=in.(MewPocket,GoFileMaster)&status=eq.success&order=created_at.desc&limit=%d", limit*4)
 	if err := c.get(path, &rows); err != nil {
 		return nil, fmt.Errorf("readable master filenames: %w", err)
 	}
 	seen := make(map[string]bool, len(rows))
-	out := make([]string, 0, len(rows))
+	candidates := make([]string, 0, len(rows))
 	for _, r := range rows {
 		if r.Filename == "" || seen[r.Filename] {
 			continue
 		}
 		seen[r.Filename] = true
-		out = append(out, r.Filename)
+		candidates = append(candidates, r.Filename)
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	// Cross-filter against pending queue rows so done/failed/processing
+	// recordings do not starve older pending readable masters.
+	pending := make(map[string]bool, len(candidates))
+	const batch = 50
+	for start := 0; start < len(candidates); start += batch {
+		end := start + batch
+		if end > len(candidates) {
+			end = len(candidates)
+		}
+		var jobs []row
+		qpath := "/processing_queue?select=filename&status=eq.pending&filename=in.(" + joinEscaped(candidates[start:end]) + ")"
+		if err := c.get(qpath, &jobs); err != nil {
+			return nil, fmt.Errorf("readable pending filter: %w", err)
+		}
+		for _, j := range jobs {
+			if j.Filename != "" {
+				pending[j.Filename] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(pending))
+	for _, name := range candidates {
+		if pending[name] {
+			out = append(out, name)
+			if len(out) >= limit {
+				break
+			}
+		}
 	}
 	return out, nil
 }

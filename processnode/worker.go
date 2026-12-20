@@ -535,19 +535,14 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	processedPath := filepath.Join(procDir, normalizeOutputName(filename))
 	remuxStart := time.Now()
 	prepPath, prepErr := prepareVideo(ctx, rawPath, processedPath, rec.Duration, cfg, logf, warnf)
-	if prepErr == nil && prepPath != "" {
-		processedPath = prepPath
-	} else {
-		// Non-fatal fallback to the original master, but the master itself must
-		// not be obviously truncated/corrupt.
-		warnf("processing: video processing failed for %s: %v — using the original file", filename, prepErr)
+	if prepErr != nil {
 		if processedPath != rawPath {
 			os.Remove(processedPath)
 		}
-		if verr := validateMediaDuration(rawPath, rec.Duration); verr != nil {
-			return fmt.Errorf("master media invalid for %s: %w", filename, verr)
-		}
-		processedPath = rawPath
+		return fmt.Errorf("video processing failed for %s: %w", filename, prepErr)
+	}
+	if prepPath != "" {
+		processedPath = prepPath
 	}
 	remuxDur := time.Since(remuxStart)
 
@@ -1135,7 +1130,7 @@ func mewPocketCleanupPlan(entries []database.UploadJournal) (name string, soleMa
 			if mpLink == "" {
 				mpLink = e.Link
 			}
-		case "Uploadg", "Origrid":
+		case "Uploadg", "Origrid", "GoFileMaster":
 			otherMaster = true
 		}
 	}

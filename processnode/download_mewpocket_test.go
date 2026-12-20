@@ -161,8 +161,11 @@ func TestDownloadMasterOrderPutsTheHealthyTierFirst(t *testing.T) {
 	uploadgQuotaUntil.Store(time.Now().Add(time.Hour))
 	defer uploadgQuotaUntil.Store(time.Now().Add(-time.Minute))
 	order = downloadMasterOrder(links)
-	if order[0] != "GoFileMaster" {
-		t.Fatalf("while the quota breaker is armed the quota-free transfer tier must be tried first, got %v", order)
+	if order[0] != "MewPocket" {
+		t.Fatalf("while the quota breaker is armed MewPocket must be tried first, got %v", order)
+	}
+	if order[1] != "GoFileMaster" {
+		t.Fatalf("while the quota breaker is armed GoFileMaster must follow MewPocket as fallback, got %v", order)
 	}
 	// A quota error on Uploadg must not abort while another host still has a copy.
 	if !hasAnyHostLink(links, order[1:]) {
