@@ -557,7 +557,15 @@ jobs:
                 backup.dump|./backup.dump|pgsodium_root.key|./pgsodium_root.key|postgresql.auto.conf|./postgresql.auto.conf|dump.rdb|./dump.rdb|appendonlydir|./appendonlydir|appendonlydir/|./appendonlydir/|appendonlydir/appendonly.aof.manifest|./appendonlydir/appendonly.aof.manifest|volumes/functions|./volumes/functions|volumes/functions/|./volumes/functions/|volumes/snippets|./volumes/snippets|volumes/snippets/|./volumes/snippets/|volumes/inbucket/data|./volumes/inbucket/data|volumes/inbucket/data/|./volumes/inbucket/data/|volumes/redis/data/dump.rdb|./volumes/redis/data/dump.rdb|volumes/redis/data/appendonly.aof|./volumes/redis/data/appendonly.aof|volumes/redis/data/appendonlydir|./volumes/redis/data/appendonlydir|volumes/redis/data/appendonlydir/|./volumes/redis/data/appendonlydir/|db-backups|./db-backups|db-backups/|./db-backups/|db-backups/globals.sql|./db-backups/globals.sql|db-backups/manifest.tsv|./db-backups/manifest.tsv|db-backups/db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].d|./db-backups/db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].d|db-backups/db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].d/|./db-backups/db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].d/|db-backups/db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].d/*|./db-backups/db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].d/*|db-backups/db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].dump|./db-backups/db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].dump|.state-settings.env|./.state-settings.env|.cf-creds|./.cf-creds|state-ts|./state-ts)
                   case "$member" in
                     */) ;;
-                    *) printf '%s\n' "$member" >> "$members_file" ;;
+                    *)
+                      # With a PGDATA snapshot, the multi-hundred-MB SQL dump is
+                      # not needed on the fast path. Leave it inside the archive
+                      # and extract it only if the fast path ever falls back.
+                      case "$member" in
+                        backup.dump|./backup.dump|db-backups|./db-backups|db-backups/*|./db-backups/*)
+                          if [ -s ./supabase-pgdata.tar.zst ]; then continue; fi ;;
+                      esac
+                      printf '%s\n' "$member" >> "$members_file" ;;
                   esac
                   ;;
                 volumes/functions/*|./volumes/functions/*|volumes/snippets/*|./volumes/snippets/*|volumes/inbucket/data/*|./volumes/inbucket/data/*)
@@ -763,6 +771,8 @@ jobs:
               echo "    Database set: $(wc -l < ./db-backups/manifest.tsv | tr -d ' ') database(s) will be restored by restore_db()"
             elif [ -f ./backup.dump ]; then
               echo "    Legacy DB dump: $(du -h ./backup.dump | cut -f1)  will be restored by restore_db()"
+            elif [ -s ./supabase-pgdata.tar.zst ]; then
+              echo "    DB dump: skipped on disk (PGDATA snapshot primary; dump remains in state archive for fallback)"
             else
               echo "    DB dump: absent (fresh database)"
             fi
@@ -868,11 +878,19 @@ jobs:
           # prints "No database backup found; starting a fresh database" and keeps
           # going when the directory exists but the manifest/globals are missing,
           # which booted an empty stack and then snapshotted it over the good archive.
-          if [ -f ./supabase-state.tar.zst ] \
-             && [ ! -f ./backup.dump ] \
-             && { [ ! -s ./db-backups/manifest.tsv ] || [ ! -s ./db-backups/globals.sql ]; }; then
-            echo "::error::state archive contains no usable database backup (manifest/globals missing); refusing to start a silent fresh database"
-            exit 1
+          if [ -f ./supabase-state.tar.zst ]; then
+            if [ -s ./supabase-pgdata.tar.zst ]; then
+              # PGDATA snapshot is the primary boot path; still prove the state
+              # archive carries a database manifest so fallback can never boot
+              # an empty database and snapshot over the good archive.
+              if ! tar -tf ./supabase-state.tar.zst 2>/dev/null | grep -qE '(^|\./)db-backups/manifest\.tsv$'; then
+                echo "::error::state archive contains no database manifest; refusing to start a silent fresh database"
+                exit 1
+              fi
+            elif [ ! -f ./backup.dump ] && { [ ! -s ./db-backups/manifest.tsv ] || [ ! -s ./db-backups/globals.sql ]; }; then
+              echo "::error::state archive contains no usable database backup (manifest/globals missing); refusing to start a silent fresh database"
+              exit 1
+            fi
           fi
 
           # Ensure the 'main' edge function exists BEFORE containers start.
@@ -999,8 +1017,11 @@ jobs:
             # sudo: a previous fast-path attempt (or the extraction below) may
             # have left root/uid-999-owned files that a plain rm cannot delete.
             sudo rm -rf ./volumes/db/data
-            if sudo tar -I 'zstd -T0 -3' -xf ./supabase-pgdata.tar.zst -C . 2>/dev/null \
-               && [ -f ./volumes/db/data/PG_VERSION ]; then
+            PGDATA_PG_VERSION=""
+            if sudo tar -I 'zstd -T0 -3' -xf ./supabase-pgdata.tar.zst -C . 2>/dev/null; then
+              PGDATA_PG_VERSION=$(sudo find ./volumes/db/data -maxdepth 3 -name PG_VERSION -type f -print -quit 2>/dev/null || true)
+            fi
+            if [ -n "$PGDATA_PG_VERSION" ]; then
               # The db-config volume (postgres custom config + pgsodium key)
               # is regenerated by init scripts on a fresh datadir — which the
               # fast path skips — so restore the captured copy before start.
@@ -1033,6 +1054,10 @@ jobs:
               # would fail and leave a dirty datadir that breaks the fresh
               # initdb on the fallback path.
               sudo rm -rf ./volumes/db/data ./db-config-snapshot
+              if [ ! -f ./backup.dump ] && [ ! -s ./db-backups/manifest.tsv ] && [ -f ./supabase-state.tar.zst ]; then
+                echo "  Extracting database dump from state archive for fallback restore..."
+                tar -xf ./supabase-state.tar.zst -C . --no-same-owner --no-same-permissions || true
+              fi
             fi
           fi
 
@@ -1567,7 +1592,7 @@ jobs:
           echo "   Restarting supavisor after DB restore..."
           docker compose restart supavisor > /dev/null 2>&1 || echo "    pooler restart signal failed"
           POOLER_READY=0
-          for i in $(seq 1 36); do
+          for i in $(seq 1 8); do
             sleep 2
             STATUS=$(docker compose ps supavisor --format json 2>/dev/null | grep -o '"Health":"[^"]*"' | cut -d'"' -f4 || true)
             STATE=$(docker compose ps supavisor --format json 2>/dev/null | grep -o '"State":"[^"]*"' | cut -d'"' -f4 || true)
@@ -1575,13 +1600,13 @@ jobs:
               echo "   supavisor healthy after ${i}x2s"
               POOLER_READY=1
               break
-            elif [ "$i" -eq 15 ] && [ "$POOLER_READY" -eq 0 ]; then
-              echo "   supavisor still starting  second restart at 30s..."
+            elif [ "$i" -eq 4 ] && [ "$POOLER_READY" -eq 0 ]; then
+              echo "   supavisor still starting  second restart at 8s..."
               docker compose restart supavisor > /dev/null 2>&1 || true
             fi
           done
           if [ "$POOLER_READY" -eq 0 ]; then
-            echo "    supavisor not healthy after 60s  Docker restart policy will recover it"
+            echo "    supavisor not healthy after 16s  Docker restart policy will recover it (API/db primary unaffected)"
             echo "=== SUPAVISOR LOGS (diagnostic) ==="
             docker compose logs --tail=60 supavisor 2>&1 | sed 's/^/    /' || true
             echo "=== END SUPAVISOR LOGS ==="
@@ -2071,7 +2096,7 @@ jobs:
                    -cf ./supabase-pgdata.tar.zst.new -C . volumes/db/data db-config-snapshot \
                   && sudo chown "$(id -u):$(id -g)" ./supabase-pgdata.tar.zst.new \
                   && mv -f ./supabase-pgdata.tar.zst.new ./supabase-pgdata.tar.zst \
-                  && [ -f ./volumes/db/data/PG_VERSION ]; then
+                  && [ -n "$(sudo find ./volumes/db/data -maxdepth 3 -name PG_VERSION -type f -print -quit 2>/dev/null)" ]; then
                 echo "  ✅ PGDATA snapshot captured ($(du -h ./supabase-pgdata.tar.zst | cut -f1))"
               else
                 rm -f ./supabase-pgdata.tar.zst.new
