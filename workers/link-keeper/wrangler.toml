@@ -4,14 +4,13 @@ compatibility_date = "2025-04-01"
 
 # Touch activity-windowed hosts' pages so their expiry clocks reset.
 # Free plan: 50 subrequests/invocation -> MAX_TOUCHES=45 leaves room for
-# the select + batched upsert. 6 crons/hour x 45 = ~6,480 touches/day.
-[triggers]
-crons = ["*/10 * * * *"]
-
+# the select + batched upsert. No cron trigger here: the account's 5 cron slots
+# are full; node-watchman calls /tick every 10 minutes instead.
 [observability]
 enabled = true
 head_sampling_rate = 1
 
 
 [vars]
-# SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are secrets (wrangler secret put)
+SUPABASE_URL = "https://supabase.chuglii.in"
+# SUPABASE_SERVICE_ROLE_KEY remains a secret (wrangler secret put)

@@ -13,9 +13,6 @@ compatibility_date = "2025-04-01"
 [vars]
 GITHUB_OWNER = "apunlegendhai010-cell"
 FLEET_REPO = "chuglii-fleet"
-# One-time cutover gate: the old run (started 18:20 UTC) can live until >=00:19 UTC.
-# Keep the worker from dispatching the new fleet until the old session has finished.
-NOT_BEFORE = "2026-12-21T00:27:00Z"
 KEEPER_URL = "https://link-keeper.maskmails.workers.dev"
 MASTER_KEEPER_URL = "https://master-keeper.maskmails.workers.dev"
 

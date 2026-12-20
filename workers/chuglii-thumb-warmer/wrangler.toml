@@ -2,6 +2,9 @@ name = "chuglii-thumb-warmer"
 main = "src/index.js"
 compatibility_date = "2025-01-15"
 
+[vars]
+SUPABASE_URL = "https://supabase.chuglii.in"
+
 
 [triggers]
 # Every 15 minutes: warm the edge cache for the newest catalog thumbnails so

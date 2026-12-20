@@ -71,8 +71,6 @@ function serviceConfigs(env) {
   // Single-repo, single-workflow fleet: fleet.yml contains all 12 long-lived
   // jobs (5 recorders + 5 processors + supabase + scraper).
   if (!env.GITHUB_TOKEN) return [];
-  const notBefore = Date.parse(env.NOT_BEFORE || "");
-  if (Number.isFinite(notBefore) && Date.now() < notBefore) return [];
   const owner = requireOwner(env, "serviceConfigs");
   const repo = env.FLEET_REPO || "chuglii-fleet";
   const token = env.GITHUB_TOKEN;
@@ -393,26 +391,29 @@ async function evaluateRepo(config, headers) {
     }
   }
 
-  // 3. STUCK QUEUE PURGE: If no run is in progress, but a run is stuck in queue > 3 minutes
+  // 3. QUEUED RUN: a matrix workflow can report run.status="queued" even while
+  // some jobs are already in_progress (GitHub API run status lags when part of
+  // the matrix is waiting for concurrency/runner slots). Never cancel that run
+  // or dispatch another one — check its jobs first and treat it as active.
   if (queuedRuns.length > 0) {
     const oldest = queuedRuns[0];
-    const queueAge = Date.now() - new Date(oldest.created_at).getTime();
-    if (queueAge > 3 * 60 * 1000) {
-      console.log(`[${repo}] Run ${oldest.id} stuck in queue for ${fmtDuration(queueAge)}, cancelling to re-dispatch cleanly`);
-      try {
-        await ghFetch(
-          `https://api.github.com/repos/${config.owner}/${repo}/actions/runs/${oldest.id}/cancel`,
-          headers,
-          { method: "POST" }
-        );
-      } catch (err) {}
-    } else {
-      // Fresh dispatch (< 3 min ago), let GitHub Actions assign a runner
-      state.status = oldest.status;
-      state.lastRun = oldest.created_at;
-      state.lastConclusion = null;
-      return state;
+    let hasStartedJobs = false;
+    try {
+      const jr = await ghFetch(
+        `https://api.github.com/repos/${config.owner}/${repo}/actions/runs/${oldest.id}/jobs?per_page=50`,
+        headers
+      );
+      if (jr.ok) {
+        const { jobs } = await jr.json();
+        hasStartedJobs = (jobs || []).some((j) => j.status === "in_progress" || j.status === "completed" || j.conclusion);
+      }
+    } catch (err) {
+      console.warn(`[${repo}] queued-run job check failed: ${err.message}`);
     }
+    state.status = hasStartedJobs ? "in_progress" : oldest.status;
+    state.lastRun = oldest.run_started_at || oldest.created_at;
+    state.lastConclusion = null;
+    return state;
   }
 
   // 4. LATEST COMPLETED: Evaluate time since last completed run
