@@ -62,6 +62,12 @@ func uploadgQuotaOutageActive() (time.Time, bool) {
 	return t, ok && t.After(time.Now())
 }
 
+// clearUploadgQuotaOutage resets the local breaker once an Uploadg read succeeds
+// so this node agrees with the cleared fleet state.
+func clearUploadgQuotaOutage() {
+	uploadgQuotaUntil.Store(time.Time{})
+}
+
 // isUploadgQuotaError reports whether err is the Uploadg daily download
 // quota 429 (as opposed to a transient network/HTTP failure).
 func isUploadgQuotaError(err error) bool {

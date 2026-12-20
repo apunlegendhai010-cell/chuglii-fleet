@@ -82,3 +82,26 @@ func TestMultiNodeQueueGuards(t *testing.T) {
 		t.Fatalf("RequeueExhaustedProcessingJobs PATCH must guard status=eq.failed&attempts=gte.5, got %s", last)
 	}
 }
+
+func TestHasActiveJobForHash(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.RawQuery, "file_hash=eq.dup123") {
+			_, _ = w.Write([]byte(`[{"id":"other-row"}]`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "test-key")
+	if !c.hasActiveJobForHash("dup123", "my-row") {
+		t.Fatal("expected duplicate active hash to be detected")
+	}
+	if c.hasActiveJobForHash("dup123", "other-row") {
+		t.Fatal("same row id must not block itself")
+	}
+	if c.hasActiveJobForHash("unique", "my-row") {
+		t.Fatal("unique hash must not be blocked")
+	}
+}

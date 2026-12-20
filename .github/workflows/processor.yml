@@ -34,12 +34,14 @@ jobs:
   # Resolve matrix shards once so single-node mode (default) and multi-node
   # matrix mode share the exact same safe workflow. Set repo variable
   # PROCESSOR_NODES='["node-6a","node-6b"]' (or pass input `nodes`) to scale.
+  # prepare job outputs `shards` count so processor scales per-node master host caps.
   prepare:
     runs-on: ubuntu-latest
     outputs:
       nodes: ${{ steps.cfg.outputs.nodes }}
       leader: ${{ steps.cfg.outputs.leader }}
       workers: ${{ steps.cfg.outputs.workers }}
+      shards: ${{ steps.cfg.outputs.shards }}
     steps:
       - id: cfg
         shell: pwsh
@@ -61,11 +63,13 @@ jobs:
           $json = ($arr | ConvertTo-Json -Compress)
           if ($arr.Count -eq 1 -and -not $json.StartsWith('[')) { $json = "[$json]" }
           $leader = $arr[0]
+          $shards = "$($arr.Count)"
           $workers = if ($arr.Count -gt 1) { '3' } else { '5' }
           "nodes=$json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "leader=$leader" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "workers=$workers" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Matrix nodes=$json leader=$leader workers=$workers"
+          "shards=$shards" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Matrix nodes=$json leader=$leader workers=$workers shards=$shards"
 
   processor:
     needs: prepare
@@ -183,6 +187,7 @@ jobs:
           PROCESSOR_MODE: 'true'
           REFRESH_COOKIES: 'false'
           NODE_ID: ${{ matrix.node }}
+          PROCESSOR_SHARD_COUNT: ${{ needs.prepare.outputs.shards }}
           PROCESSOR_MAINTENANCE_LEADER: ${{ matrix.node == needs.prepare.outputs.leader }}
           PROCESSOR_WORK_DIR: 'D:/videos'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}

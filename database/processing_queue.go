@@ -77,6 +77,29 @@ func (c *Client) EnqueueProcessingJob(job *ProcessingJob) error {
 // ones whose archive is on a healthy host, and the older backlog cannot be
 // processed until that host recovers anyway — FIFO would park the queue behind
 // hundreds of unprocessable rows.
+// hasActiveJobForHash reports whether another processing_queue row with the
+// same file_hash is currently in status='processing', preventing two matrix
+// shards from duplicating work on duplicate-enqueued rows.
+func (c *Client) hasActiveJobForHash(fileHash, excludeID string) bool {
+	fileHash = strings.TrimSpace(fileHash)
+	if fileHash == "" {
+		return false
+	}
+	var rows []struct {
+		ID string `json:"id"`
+	}
+	q := fmt.Sprintf("/processing_queue?select=id&status=eq.processing&file_hash=eq.%s&limit=2", url.QueryEscape(fileHash))
+	if err := c.get(q, &rows); err != nil {
+		return false // fail open so a transient GET glitch never stalls claiming
+	}
+	for _, r := range rows {
+		if r.ID != "" && r.ID != excludeID {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) ClaimNextProcessingJob(nodeID string, maxAttempts int, retryBackoff time.Duration, newestFirst bool) (*ProcessingJob, error) {
 	now := time.Now().UTC()
 
@@ -98,13 +121,23 @@ func (c *Client) ClaimNextProcessingJob(nodeID string, maxAttempts int, retryBac
 	}
 	for attempt := 0; attempt < 5; attempt++ {
 		var jobs []ProcessingJob
-		if err := c.get("/processing_queue?status=eq.pending&order="+order+"&limit=1", &jobs); err != nil {
+		if err := c.get("/processing_queue?status=eq.pending&order="+order+"&limit=5", &jobs); err != nil {
 			return nil, fmt.Errorf("claim processing job: %w", err)
 		}
 		if len(jobs) == 0 {
 			return nil, nil
 		}
-		job := jobs[0]
+		var job *ProcessingJob
+		for i := range jobs {
+			if c.hasActiveJobForHash(jobs[i].FileHash, jobs[i].ID) {
+				continue
+			}
+			job = &jobs[i]
+			break
+		}
+		if job == nil {
+			return nil, nil
+		}
 		rawNow := time.Now().UTC().Format(time.RFC3339Nano)
 		resp, err := c.requestPrefer("PATCH",
 			fmt.Sprintf("/processing_queue?id=eq.%s&status=eq.pending", url.QueryEscape(job.ID)),
@@ -409,6 +442,9 @@ func (c *Client) ClaimProcessingJobByName(nodeID, filename string) (*ProcessingJ
 		return nil, nil
 	}
 	job := jobs[0]
+	if c.hasActiveJobForHash(job.FileHash, job.ID) {
+		return nil, nil
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	resp, err := c.requestPrefer("PATCH",
 		fmt.Sprintf("/processing_queue?id=eq.%s&status=eq.pending", url.QueryEscape(job.ID)),

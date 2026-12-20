@@ -1,6 +1,8 @@
 package uploader
 
 import (
+	"os"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -28,7 +30,28 @@ const (
 	// defaultMewPocketConcurrency caps parallel uploads per node to our own
 	// MewPocket hub so 5 recorders + node-6 cannot overwhelm it simultaneously.
 	defaultMewPocketConcurrency = 6
+	defaultGoFileMasterConcurrency = 4
 )
+
+// scaledCap divides a fleet-wide master-host cap across PROCESSOR_SHARD_COUNT
+// matrix shards (rounded up, min 1) so running 2-4 parallel processor nodes
+// does not multiply aggregate pressure on shared master hosts.
+func scaledCap(base int) int {
+	n := 1
+	if v := os.Getenv("PROCESSOR_SHARD_COUNT"); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 1 {
+			n = parsed
+		}
+	}
+	if n <= 1 {
+		return base
+	}
+	c := (base + n - 1) / n
+	if c < 1 {
+		return 1
+	}
+	return c
+}
 
 var (
 	hostSemMu sync.RWMutex
@@ -46,10 +69,10 @@ var (
 		"AnonMP4":    make(chan struct{}, defaultHostConcurrency),
 		"VikingFile": make(chan struct{}, defaultHostConcurrency),
 		"AsiaStream": make(chan struct{}, 5),
-		// Master-archive tier (see defaultUploadgConcurrency above).
-		"Uploadg":      make(chan struct{}, defaultUploadgConcurrency),
-		"GoFileMaster": make(chan struct{}, 4),
-		"MewPocket":    make(chan struct{}, defaultMewPocketConcurrency),
+		// Master-archive tier (see defaultUploadgConcurrency above; scaled by PROCESSOR_SHARD_COUNT).
+		"Uploadg":      make(chan struct{}, scaledCap(defaultUploadgConcurrency)),
+		"GoFileMaster": make(chan struct{}, scaledCap(defaultGoFileMasterConcurrency)),
+		"MewPocket":    make(chan struct{}, scaledCap(defaultMewPocketConcurrency)),
 		// Image upload hosts (thumbnails, sprites, previews)
 		"Catbox":         make(chan struct{}, defaultHostConcurrency),
 		"Pixhost":        make(chan struct{}, defaultHostConcurrency),

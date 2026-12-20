@@ -536,9 +536,12 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	// MewPocket download made the recorders go back to Uploadg-only archives
 	// while the quota was still dead (found live 2026-12-19 09:46Z: state said
 	// "clear" while the quota was still armed locally).
-	if masterHost == "Uploadg" && uploadgQuotaStatePublished.CompareAndSwap(true, false) {
-		if cerr := server.ClearUploadgDownloadQuotaState(); cerr != nil {
-			warnf("processing: could not clear the Uploadg quota state: %v", cerr)
+	if masterHost == "Uploadg" {
+		clearUploadgQuotaOutage()
+		if uploadgQuotaStatePublished.CompareAndSwap(true, false) {
+			if cerr := server.ClearUploadgDownloadQuotaState(); cerr != nil {
+				warnf("processing: could not clear the Uploadg quota state: %v", cerr)
+			}
 		}
 	}
 

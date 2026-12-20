@@ -324,7 +324,10 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 	// other workers' downloads/uploads on the 4-vCPU runner.
 	release, ok := acquireTranscodeSlot(ctx, cfg)
 	if !ok {
-		return outPath, ctx.Err()
+		if ctx.Err() != nil {
+			return outPath, ctx.Err()
+		}
+		return outPath, fmt.Errorf("transcode slot busy (waited %s)", transcodeSlotWaitBudget)
 	}
 	defer release()
 
@@ -399,6 +402,8 @@ var (
 	transcodeSemN  int
 )
 
+const transcodeSlotWaitBudget = 15 * time.Minute
+
 func acquireTranscodeSlot(ctx context.Context, cfg *Config) (func(), bool) {
 	n := 1
 	if cfg != nil && cfg.TranscodeConcurrency > 0 {
@@ -411,9 +416,15 @@ func acquireTranscodeSlot(ctx context.Context, cfg *Config) (func(), bool) {
 	}
 	sem := transcodeSem
 	transcodeSemMu.Unlock()
+	// Bound the wait so a queued worker releases cleanly instead of burning
+	// the entire 60-minute job timeout waiting behind a long encode.
+	timer := time.NewTimer(transcodeSlotWaitBudget)
+	defer timer.Stop()
 	select {
 	case sem <- struct{}{}:
 		return func() { <-sem }, true
+	case <-timer.C:
+		return func() {}, false
 	case <-ctx.Done():
 		return func() {}, false
 	}
