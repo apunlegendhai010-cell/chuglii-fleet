@@ -68,18 +68,15 @@ function requireOwner(env, label) {
 }
 
 function serviceConfigs(env) {
-  // Single-repo fleet: all long-lived services run from chuglii-backend as
-  // separate workflows. Each workflow is watched independently.
+  // Single-repo, single-workflow fleet: fleet.yml contains all 12 long-lived
+  // jobs (5 recorders + 5 processors + supabase + scraper).
   if (!env.GITHUB_TOKEN) return [];
   const owner = requireOwner(env, "serviceConfigs");
   const repo = env.FLEET_REPO || "chuglii-backend";
   const token = env.GITHUB_TOKEN;
-  const base = { owner, repo, branch: "main", token };
   return [
-    { ...base, workflow: "secure-rdp.yml", graceMs: 20 * 60 * 1000, maxRunDurationMs: 6 * 3600 * 1000, throttleMax: 8 },
-    { ...base, workflow: "processor.yml", graceMs: 5 * 60 * 1000, maxRunDurationMs: 6 * 3600 * 1000, throttleMax: 8 },
-    { ...base, workflow: "supabase-host.yml", graceMs: 30 * 1000, maxRunDurationMs: 5.5 * 3600 * 1000, throttleMax: 15, fastPoll: true },
-    { ...base, workflow: "scrapers-auto-sync.yml", graceMs: 60 * 1000, maxRunDurationMs: 5.5 * 3600 * 1000, throttleMax: 15, fastPoll: true },
+    { owner, repo, token, workflow: "fleet.yml", branch: "main",
+      graceMs: 60 * 1000, maxRunDurationMs: 6.2 * 3600 * 1000, throttleMax: 15, fastPoll: true },
   ];
 }
 

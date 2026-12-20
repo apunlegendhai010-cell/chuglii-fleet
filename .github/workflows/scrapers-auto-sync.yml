@@ -1,28 +1,25 @@
 name: Chuglii All-In-One Auto Scraper Fleet
-run-name: Scraper Fleet ${{ github.event.inputs.triggered_by && format('({0})', github.event.inputs.triggered_by) || '(scheduled all-feeds)' }}
+run-name: Scraper Fleet ${{ inputs.triggered_by && format('({0})', inputs.triggered_by) || '(scheduled all-feeds)' }}
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       triggered_by:
-        description: 'Source of the trigger'
         required: false
+        type: string
         default: 'manual'
       session_minutes:
-        description: 'Daemon session duration in minutes. Must stay well under the 5.5h hard cancel (node-watchman) so the post-session backfills and the checkpoint commit always run. 280 leaves ~45 min of the 325-min job timeout for install, the title backfills, the checkpoint commit and the successor dispatch.'
         required: false
+        type: string
         default: '280'
       interval_seconds:
-        description: 'Interval between scan cycles in seconds (default: 60 = 1m)'
         required: false
+        type: string
         default: '60'
       deep_backfill:
-        description: 'Activate deep backfill until archives are fully indexed (none | chinese | fangsung | studios | tanhua911 | all)'
         required: false
+        type: string
         default: 'none'
-  schedule:
-    # Watchdog trigger every 6 hours in case self-chaining misses or is interrupted
-    - cron: '0 */6 * * *'
 
 # Serialize runs without cancelling the predecessor: a self-chained successor
 # used to cancel its parent mid-checkpoint-commit with cancel-in-progress: true.
@@ -143,14 +140,14 @@ jobs:
         # Sets a persistent flag in the DB; every chained session keeps
         # grinding the archive backlog until all zones report complete, then
         # the fleet auto-deactivates deep mode.
-        if: ${{ github.event.inputs.deep_backfill != '' && github.event.inputs.deep_backfill != 'none' }}
-        run: python -X utf8 scraper/deep_backfill.py set ${{ github.event.inputs.deep_backfill }}
+        if: ${{ inputs.deep_backfill != '' && inputs.deep_backfill != 'none' }}
+        run: python -X utf8 scraper/deep_backfill.py set ${{ inputs.deep_backfill }}
 
       - name: Run Unified Human-Adaptive Scraper Daemon
         id: scraper-daemon
         env:
-          SESSION_MINS: ${{ github.event.inputs.session_minutes || '280' }}
-          INTERVAL_SECS: ${{ github.event.inputs.interval_seconds || '60' }}
+          SESSION_MINS: ${{ inputs.session_minutes || '280' }}
+          INTERVAL_SECS: ${{ inputs.interval_seconds || '60' }}
         run: |
           echo "=========================================================="
           echo "Starting Chuglii All-In-One Unified Scraper Fleet"
@@ -301,58 +298,7 @@ jobs:
             echo "[*] No checkpoint changes to commit."
           fi
 
-      - name: Autotrigger successor run without queuing
-        id: self-chain
-        # Dispatched even when the daemon crashed: the daemon step records the
-        # crash as an output and the final gate fails the run, so the chain
-        # never stops just because one session broke.
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo ""
-          echo "+=============================================================+"
-          echo "|  SESSION COMPLETED CLEANLY - DISPATCHING SUCCESSOR          |"
-          echo "+=============================================================+"
-
-          # Dispatches a successor that waits for this run to finish (serialized
-          # concurrency), so checkpoint commits are never cancelled mid-write.
-          #
-          # The old version ended in `|| true`: a rejected dispatch (expired
-          # token, missing actions:write, API hiccup) left the fleet dead with a
-          # green run, and the 6-hourly schedule could not recover it because it
-          # shares this concurrency group and gets cancelled while queued.
-          before=$(gh run list --workflow=scrapers-auto-sync.yml --limit 1 \
-                     --json databaseId --jq '.[0].databaseId // 0')
-          dispatched=0
-          for attempt in 1 2 3; do
-            gh workflow run scrapers-auto-sync.yml \
-              --ref "${{ github.ref_name }}" \
-              -f triggered_by="self-chain" \
-              -f session_minutes="${{ github.event.inputs.session_minutes || '280' }}" \
-              -f interval_seconds="${{ github.event.inputs.interval_seconds || '60' }}" || true
-            # `gh workflow run` exits 0 on 204 while the run is still being
-            # created, so verify that a *new* run id exists before believing it.
-            for _ in 1 2 3 4 5 6; do
-              sleep 10
-              newest=$(gh run list --workflow=scrapers-auto-sync.yml --limit 1 \
-                         --json databaseId --jq '.[0].databaseId // 0')
-              if [ "${newest:-0}" != "${before:-0}" ] && [ "${newest:-0}" != "0" ]; then
-                dispatched=1
-                break
-              fi
-            done
-            if [ "$dispatched" -eq 1 ]; then break; fi
-            echo "::warning::successor dispatch attempt ${attempt}/3 was not confirmed; retrying in 20s."
-            sleep 20
-          done
-
-          if [ "$dispatched" -ne 1 ]; then
-            echo "::error title=Successor dispatch failed::No successor run was created after 3 attempts. The fleet watchdog restarts the chain within 20 minutes; check actions:write and the GH_TOKEN."
-            exit 1
-          fi
-
-          echo "[✓] Successor workflow dispatched. 24/7 handoff complete."
+      # Next fleet session is queued once by fleet.yml schedule-next (single workflow).
 
       - name: Fail the run if the daemon crashed
         # The chain must survive a daemon crash, but a crashed session has to be

@@ -1,20 +1,17 @@
 name: Secure RDP
-run-name: Secure RDP${{ github.event.inputs.triggered_by == 'workflow-watchman' && ' (watchman)' || '' }}
+run-name: Secure RDP${{ inputs.triggered_by == 'workflow-watchman' && ' (watchman)' || '' }}
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'
-  workflow_dispatch:
+  workflow_call:
     inputs:
       triggered_by:
-        description: 'Source of the trigger'
         required: false
+        type: string
         default: ''
       nodes:
-        description: 'Optional JSON array of recorder node IDs (e.g. ["node-1","node-2"]); default vars.RECORDER_NODES'
         required: false
+        type: string
         default: ''
-
 permissions:
   contents: read
   actions: write
@@ -34,10 +31,6 @@ permissions:
 # moment a newer run is triggered — the active recorder must keep running; only
 # queued extras would vanish). The Init self-cancel check and the keep-alive run
 # arbiter are kept as in-session backstops regardless.
-concurrency:
-  group: secure-rdp
-  cancel-in-progress: false
-
 env:
   GH_TOKEN: ${{ github.token }}
   # Every action in this workflow now runs on Node 24 (checkout v5+,
@@ -364,28 +357,3 @@ jobs:
             $body = @{ embeds = @($embed) } | ConvertTo-Json -Depth 4
             Invoke-RestMethod -Uri $hook -Method Post -ContentType 'application/json' -Body $body -ErrorAction SilentlyContinue
           }
-
-  # Dispatch the next recorder session exactly ONCE after all matrix recorders
-  # finish. The workflow concurrency group queues it behind this run and starts
-  # it when the whole batch completes.
-  schedule-next:
-    needs: [prepare, rdp]
-    if: always()
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - name: Schedule next recorder session
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NODES: ${{ needs.prepare.outputs.nodes }}
-        run: |
-          for attempt in 1 2 3; do
-            if gh workflow run secure-rdp.yml                  --repo "$GITHUB_REPOSITORY"                  --ref "${GITHUB_REF_NAME:-main}"                  -f triggered_by=self-chain                  -f nodes="$NODES"; then
-              echo "Next recorder session queued"
-              exit 0
-            fi
-            sleep $((attempt * 10))
-          done
-          echo "::warning::could not schedule next recorder session; node-watchman will re-dispatch"
-          exit 0

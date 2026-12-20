@@ -12,21 +12,16 @@ run-name: "Processor Fleet · ${{ inputs.triggered_by || 'manual' }} · #${{ git
 # All PowerShell bodies live in .github/scripts/processor/ so the Actions log
 # shows one clean line per step instead of echoing whole scripts.
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       triggered_by:
-        description: 'Source of the trigger'
         required: false
+        type: string
         default: ''
       nodes:
-        description: 'Optional JSON array of processor node IDs (e.g. ["node-6a","node-6b"])'
         required: false
+        type: string
         default: ''
-
-concurrency:
-  group: processor-node
-  cancel-in-progress: false
-
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
@@ -278,25 +273,3 @@ jobs:
           NODE_ID: ${{ matrix.node }}
           TRIGGERED_BY: ${{ inputs.triggered_by || 'manual' }}
         run: ./.github/scripts/processor/summary.ps1
-
-  # Chain the next session EXACTLY ONCE after all matrix shards finish (instead
-  # of firing once per shard). `if: always()` — NOT `always() && !cancelled()`
-  # — because the session watchdog ends each session by cancelling the job.
-  schedule-next:
-    needs: [prepare, processor]
-    if: always()
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - name: 'Source · checkout'
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 1
-          sparse-checkout: .github/scripts/processor
-      - name: 'Schedule · next session'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NODES: ${{ needs.prepare.outputs.nodes }}
-        run: ./.github/scripts/processor/schedule-next.ps1

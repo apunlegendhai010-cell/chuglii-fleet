@@ -49,21 +49,15 @@
 # =============================================================================
 
 name:  Full Supabase Self-Hosted
-run-name:  Full Supabase Self-Hosted${{ github.event.inputs.triggered_by == 'self-chain' && ' (chain)' || '' }}
+run-name:  Full Supabase Self-Hosted${{ inputs.triggered_by == 'self-chain' && ' (chain)' || '' }}
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       triggered_by:
-        description: 'Source of the trigger (self-chain handoff)'
         required: false
+        type: string
         default: ''
-concurrency:
-  group: supabase-host
-  # NO cancel-in-progress: an externally dispatched replacement QUEUES behind
-  # the active session and starts only after it ends. Never kills a live session.
-  cancel-in-progress: false
-
 env:
   SUPABASE_DIR: ./infra/supabase
   # Full-state archive: DB dump + edge functions + snippets + pgsodium key
