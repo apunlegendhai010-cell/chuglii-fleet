@@ -369,6 +369,41 @@ func (c *Client) GetMasterJournalLinks(filename string) (map[string]string, erro
 	return out, nil
 }
 
+// GetMasterJournalLinksByHash returns the successful master-archive links for
+// a recording's file_hash, newest first per host. Used as a fallback when a
+// recording was renamed (e.g. "foo (1).mp4") after the journal row was written
+// under the original filename.
+func (c *Client) GetMasterJournalLinksByHash(fileHash string) (map[string]string, error) {
+	fileHash = strings.TrimSpace(fileHash)
+	if fileHash == "" {
+		return map[string]string{}, nil
+	}
+	type entry struct {
+		Host      string `json:"host"`
+		Link      string `json:"link"`
+		CreatedAt string `json:"created_at"`
+	}
+	var rows []entry
+	path := fmt.Sprintf("/upload_journal?select=host,link,created_at&file_hash=eq.%s&status=eq.success&order=created_at.desc&limit=30",
+		url.QueryEscape(fileHash))
+	if err := c.get(path, &rows); err != nil {
+		return nil, fmt.Errorf("master journal links by hash: %w", err)
+	}
+	out := map[string]string{}
+	for _, r := range rows {
+		if r.Link == "" {
+			continue
+		}
+		switch r.Host {
+		case "Uploadg", "GoFileMaster", "MewPocket", "Origrid", "Hxfile", "FreeDL":
+			if _, exists := out[r.Host]; !exists {
+				out[r.Host] = r.Link
+			}
+		}
+	}
+	return out, nil
+}
+
 // ReadableMasterFilenames returns recording filenames whose master archive sits
 // on a host OTHER than the one currently quota-blocked (MewPocket or
 // GoFileMaster), newest first, filtered to jobs that are actually pending in

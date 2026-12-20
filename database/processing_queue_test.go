@@ -105,3 +105,30 @@ func TestHasActiveJobForHash(t *testing.T) {
 		t.Fatal("unique hash must not be blocked")
 	}
 }
+
+func TestGetMasterJournalLinksByHash(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.RawQuery, "file_hash=eq.abc999") {
+			t.Errorf("unexpected query: %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"host":"GoFileMaster","link":"https://store.gofile.io/download/web/1/a.mp4","created_at":"2026-12-20T04:29:09Z"},
+			{"host":"MewPocket","link":"https://mew-pocket.de5.net/files/a.mp4","created_at":"2026-12-20T04:20:00Z"},
+			{"host":"VOE.sx","link":"https://voe.sx/ignore-playback","created_at":"2026-12-20T04:30:00Z"}
+		]`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "test-key")
+	links, err := c.GetMasterJournalLinksByHash("abc999")
+	if err != nil {
+		t.Fatalf("GetMasterJournalLinksByHash: %v", err)
+	}
+	if links["GoFileMaster"] == "" || links["MewPocket"] == "" {
+		t.Fatalf("missing master links: %v", links)
+	}
+	if _, leaked := links["VOE.sx"]; leaked {
+		t.Fatalf("playback host must not be returned as master link: %v", links)
+	}
+}

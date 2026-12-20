@@ -305,17 +305,24 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 			// 2026-12-19 and the recorders went back to Uploadg-only archives
 			// while its reads were still blocked.
 			republishUploadgQuotaState(quotaUntil)
-			if masters, mErr := client.GetMasterJournalLinks(job.Filename); mErr == nil && len(masters) > 0 && mastersAllOnUploadg(masters) {
-				if rErr := client.ReleaseProcessingJob(job.ID, cfg.NodeID, job.Attempts-1); rErr != nil {
-					cfg.Logger.Warn("[%s/w%d] release uploadg-blocked %s: %v", cfg.NodeID, idx, job.Filename, rErr)
+			if masters, mErr := client.GetMasterJournalLinks(job.Filename); mErr == nil {
+				if len(masters) == 0 && job.FileHash != "" {
+					if byHash, hErr := client.GetMasterJournalLinksByHash(job.FileHash); hErr == nil {
+						masters = byHash
+					}
 				}
-				// Park briefly: the newest row is still the blocked one, so a
-				// tight loop would only hammer the queue. 30 s is short enough
-				// that a fresh recording is picked up almost immediately.
-				if !sleepCtx(ctx, 30*time.Second) {
-					return
+				if len(masters) > 0 && mastersAllOnUploadg(masters) {
+					if rErr := client.ReleaseProcessingJob(job.ID, cfg.NodeID, job.Attempts-1); rErr != nil {
+						cfg.Logger.Warn("[%s/w%d] release uploadg-blocked %s: %v", cfg.NodeID, idx, job.Filename, rErr)
+					}
+					// Park briefly: the newest row is still the blocked one, so a
+					// tight loop would only hammer the queue. 30 s is short enough
+					// that a fresh recording is picked up almost immediately.
+					if !sleepCtx(ctx, 30*time.Second) {
+						return
+					}
+					continue
 				}
-				continue
 			}
 		}
 
@@ -448,6 +455,14 @@ func processJob(ctx context.Context, client *database.Client, cfg *Config, job *
 	links, err := client.GetMasterJournalLinks(filename)
 	if err != nil {
 		return fmt.Errorf("master links: %w", err)
+	}
+	if len(links) == 0 && job.FileHash != "" {
+		// Renamed/deduped files (e.g. "name (1).mp4") still share the same
+		// file_hash as the original upload_journal row.
+		if byHash, hErr := client.GetMasterJournalLinksByHash(job.FileHash); hErr == nil && len(byHash) > 0 {
+			links = byHash
+			logf("processing: %s matched %d master link(s) by file_hash %s", filename, len(links), shortHash(job.FileHash))
+		}
 	}
 	if len(links) == 0 {
 		return fmt.Errorf("no successful master-archive link in the journal for %s", filename)
