@@ -61,9 +61,10 @@ type MewPocketUploader struct {
 	token    string
 	client   *http.Client
 
-	ceilingMu sync.Mutex
-	ceiling   int64
-	ceilingAt time.Time
+	ceilingMu    sync.Mutex
+	ceiling      int64
+	maxObjSize   int64
+	ceilingAt    time.Time
 }
 
 // NewMewPocketUploader builds the uploader from the environment. Everything is
@@ -101,14 +102,17 @@ func (u *MewPocketUploader) Configured() bool {
 	return u != nil && u.base != "" && u.userHash != ""
 }
 
-// MaxFileSize reports the per-file ceiling for this tier (env override, default
-// 8 GiB — the storage-bucket path allows far more, this is a sanity bound so a
-// mis-sized file never starts a multi-GB upload it cannot finish).
+// MaxFileSize reports the per-file ceiling for this tier: explicit
+// MEWPOCKET_MAX_FILE env override wins, otherwise the live maxUploadSize from
+// the hub's /api/config (default 8 GiB when unavailable).
 func (u *MewPocketUploader) MaxFileSize() int64 {
 	if v := strings.TrimSpace(os.Getenv("MEWPOCKET_MAX_FILE")); v != "" {
 		if n := parseByteSize(v); n > 0 {
 			return n
 		}
+	}
+	if _, maxObj := u.hubLimits(); maxObj > 0 {
+		return maxObj
 	}
 	return 8 << 30
 }
@@ -149,6 +153,20 @@ func (u *MewPocketUploader) UploadWithProgress(filePath string, progress Progres
 	small := u.smallFileCeiling()
 	large := st.Size() > small
 
+	// For large uploads, hash once outside the retry loop and keep the upload
+	// session across retries so a transient failure resumes from received parts.
+	var (
+		fileHash string
+		session  mewPocketUploadSession
+	)
+	if large {
+		var herr error
+		fileHash, herr = sha256OfFile(filePath)
+		if herr != nil {
+			return "", herr
+		}
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -159,7 +177,7 @@ func (u *MewPocketUploader) UploadWithProgress(filePath string, progress Progres
 			err  error
 		)
 		if large {
-			link, err = u.uploadLarge(filePath, st.Size(), progress)
+			link, err = u.uploadLarge(filePath, st.Size(), fileHash, &session, progress)
 		} else {
 			link, err = u.uploadOnce(filePath)
 		}
@@ -277,37 +295,43 @@ func (u *MewPocketUploader) uploadOnce(filePath string) (string, error) {
 	return text, nil
 }
 
-// smallFileCeiling is the size at or below which the hub's Discord transport is
-// used (its own /api/config maxFileSize). Probing is best-effort: the default
-// matches the live instance, and a wrong guess only costs one 413 that the
-// caller turns into a per-file skip.
+// smallFileCeiling returns the hub's Discord-transport limit (/api/config
+// maxFileSize).
 func (u *MewPocketUploader) smallFileCeiling() int64 {
+	small, _ := u.hubLimits()
+	return small
+}
+
+// hubLimits returns the cached (maxFileSize, maxUploadSize) reported by the
+// hub's /api/config endpoint. Falls back to (20 MiB, 0) if the probe fails.
+func (u *MewPocketUploader) hubLimits() (small, maxObj int64) {
 	if u == nil || u.base == "" {
-		return mewPocketDefaultSmallCeiling
+		return mewPocketDefaultSmallCeiling, 0
 	}
-	// Cached for the session: this decides which transport to use, and the
-	// fleet archives hundreds of recordings a day.
+	// Cached for 30 min: decides transport routing and tier ceiling.
 	u.ceilingMu.Lock()
 	if !u.ceilingAt.IsZero() && time.Since(u.ceilingAt) < 30*time.Minute && u.ceiling > 0 {
-		v := u.ceiling
+		s, m := u.ceiling, u.maxObjSize
 		u.ceilingMu.Unlock()
-		return v
+		return s, m
 	}
 	u.ceilingMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var cfg struct {
-		MaxFileSize int64 `json:"maxFileSize"`
+		MaxFileSize   int64 `json:"maxFileSize"`
+		MaxUploadSize int64 `json:"maxUploadSize"`
 	}
 	if err := u.getJSON(ctx, "/api/config", &cfg); err != nil || cfg.MaxFileSize <= 0 {
-		return mewPocketDefaultSmallCeiling
+		return mewPocketDefaultSmallCeiling, 0
 	}
 	u.ceilingMu.Lock()
 	u.ceiling = cfg.MaxFileSize
+	u.maxObjSize = cfg.MaxUploadSize
 	u.ceilingAt = time.Now()
 	u.ceilingMu.Unlock()
-	return cfg.MaxFileSize
+	return cfg.MaxFileSize, cfg.MaxUploadSize
 }
 
 func (u *MewPocketUploader) getJSON(ctx context.Context, path string, dst any) error {
@@ -328,49 +352,60 @@ func (u *MewPocketUploader) getJSON(ctx context.Context, path string, dst any) e
 	return json.Unmarshal(body, dst)
 }
 
+type mewPocketUploadSession struct {
+	uploadID string
+	token    string
+	partSize int64
+}
+
 // uploadLarge stores the file in the hub's S3-compatible storage bucket using
 // presigned multipart PUTs (verified live 2026-12-18: init -> 201 with an
 // uploadId + capability token, /parts -> presigned URLs, complete -> 202
 // {"status":"ready","url":...}). The bytes never pass through the hub's HTTP
 // server, so a multi-GB master uploads at the bucket's own speed.
 //
-// The account gate on this path resolves `userhash` against the hub's user
-// table, so a made-up hash is rejected — that is why MEWPOCKET_USERHASH is
-// required for the tier (a Bearer token alone is not enough here).
-func (u *MewPocketUploader) uploadLarge(filePath string, size int64, progress ProgressFunc) (string, error) {
+// On retry (when session already holds uploadID/token), it queries /parts with
+// no numbers to skip already-received parts instead of re-uploading from zero.
+// If a presigned PUT returns HTTP 403 (URL expired), that single part is
+// re-signed once and retried.
+func (u *MewPocketUploader) uploadLarge(filePath string, size int64, hash string, session *mewPocketUploadSession, progress ProgressFunc) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 
-	hash, err := sha256OfFile(filePath)
-	if err != nil {
-		return "", err
+	if session == nil {
+		session = &mewPocketUploadSession{}
+	}
+	resumed := session.uploadID != "" && session.token != ""
+	if !resumed {
+		var init struct {
+			UploadID string `json:"uploadId"`
+			Token    string `json:"token"`
+			PartSize int64  `json:"partSize"`
+			Complete bool   `json:"complete"`
+			URL      string `json:"url"`
+		}
+		initBody := map[string]any{
+			"originalName": filepath.Base(filePath),
+			"mime":         mimeForName(filePath),
+			"size":         size,
+			"userhash":     u.userHash,
+			"sha256":       hash,
+		}
+		if err := u.postJSON(ctx, mewPocketLargeInit, initBody, &init); err != nil {
+			return "", err
+		}
+		if init.Complete && init.URL != "" {
+			return init.URL, nil // the hub already had these exact bytes
+		}
+		if init.UploadID == "" || init.Token == "" {
+			return "", fmt.Errorf("mewpocket: large init returned no uploadId/token")
+		}
+		session.uploadID = init.UploadID
+		session.token = init.Token
+		session.partSize = init.PartSize
 	}
 
-	var init struct {
-		UploadID string `json:"uploadId"`
-		Token    string `json:"token"`
-		PartSize int64  `json:"partSize"`
-		Complete bool   `json:"complete"`
-		URL      string `json:"url"`
-	}
-	initBody := map[string]any{
-		"originalName": filepath.Base(filePath),
-		"mime":         mimeForName(filePath),
-		"size":         size,
-		"userhash":     u.userHash,
-		"sha256":       hash,
-	}
-	if err := u.postJSON(ctx, mewPocketLargeInit, initBody, &init); err != nil {
-		return "", err
-	}
-	if init.Complete && init.URL != "" {
-		return init.URL, nil // the hub already had these exact bytes
-	}
-	if init.UploadID == "" || init.Token == "" {
-		return "", fmt.Errorf("mewpocket: large init returned no uploadId/token")
-	}
-
-	partSize := init.PartSize
+	partSize := session.partSize
 	if partSize <= 0 {
 		partSize = 8 << 20
 	}
@@ -378,14 +413,41 @@ func (u *MewPocketUploader) uploadLarge(filePath string, size int64, progress Pr
 	if partCount <= 0 {
 		partCount = 1
 	}
+
+	// Resume support: only query already-received parts when retrying an
+	// existing session (fresh uploads have none yet).
+	received := map[int]int64{}
+	if resumed {
+		if got, rerr := u.receivedParts(ctx, session.uploadID, session.token); rerr == nil {
+			received = got
+		}
+	}
+
 	numbers := make([]int, 0, partCount)
+	doneParts := make([]struct {
+		number int
+		size   int64
+	}, 0, partCount)
+	var uploaded int64
 	for n := 1; n <= partCount; n++ {
+		if sz, ok := received[n]; ok && sz > 0 {
+			doneParts = append(doneParts, struct {
+				number int
+				size   int64
+			}{number: n, size: sz})
+			uploaded += sz
+			continue
+		}
 		numbers = append(numbers, n)
 	}
 
-	partURLs, err := u.signParts(ctx, init.UploadID, init.Token, numbers)
-	if err != nil {
-		return "", err
+	var partURLs map[int]string
+	if len(numbers) > 0 {
+		var err error
+		partURLs, err = u.signParts(ctx, session.uploadID, session.token, numbers)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	f, err := os.Open(filePath)
@@ -394,14 +456,8 @@ func (u *MewPocketUploader) uploadLarge(filePath string, size int64, progress Pr
 	}
 	defer f.Close()
 
-	type donePart struct {
-		number int
-		size   int64
-	}
-	doneParts := make([]donePart, 0, partCount)
 	var (
 		doneMu   sync.Mutex
-		uploaded int64
 		firstErr error
 		errMu    sync.Mutex
 		wg       sync.WaitGroup
@@ -445,7 +501,16 @@ func (u *MewPocketUploader) uploadLarge(filePath string, size int64, progress Pr
 				errMu.Unlock()
 				return
 			}
-			if perr := u.putPart(ctx, presigned, buf); perr != nil {
+			perr := u.putPart(ctx, presigned, buf)
+			if perr != nil && strings.Contains(perr.Error(), "HTTP 403") {
+				// Presigned URL expired — re-sign just this part once and retry.
+				if refreshed, serr := u.signParts(ctx, session.uploadID, session.token, []int{number}); serr == nil {
+					if newURL, ok := refreshed[number]; ok && newURL != "" {
+						perr = u.putPart(ctx, newURL, buf)
+					}
+				}
+			}
+			if perr != nil {
 				errMu.Lock()
 				if firstErr == nil {
 					firstErr = fmt.Errorf("mewpocket: part %d: %w", number, perr)
@@ -454,7 +519,10 @@ func (u *MewPocketUploader) uploadLarge(filePath string, size int64, progress Pr
 				return
 			}
 			doneMu.Lock()
-			doneParts = append(doneParts, donePart{number: number, size: length})
+			doneParts = append(doneParts, struct {
+				number int
+				size   int64
+			}{number: number, size: length})
 			uploaded += length
 			total := uploaded
 			doneMu.Unlock()
@@ -477,14 +545,37 @@ func (u *MewPocketUploader) uploadLarge(filePath string, size int64, progress Pr
 		URL    string `json:"url"`
 		Name   string `json:"name"`
 	}
-	completeBody := map[string]any{"token": init.Token, "parts": parts}
-	if err := u.postJSON(ctx, mewPocketLargeInit+"/"+url.PathEscape(init.UploadID)+"/complete", completeBody, &fin); err != nil {
+	completeBody := map[string]any{"token": session.token, "parts": parts}
+	if err := u.postJSON(ctx, mewPocketLargeInit+"/"+url.PathEscape(session.uploadID)+"/complete", completeBody, &fin); err != nil {
 		return "", err
 	}
 	if fin.URL == "" {
 		return "", fmt.Errorf("mewpocket: complete returned no url (status %q)", fin.Status)
 	}
 	return fin.URL, nil
+}
+
+// receivedParts asks the hub which parts of an active upload session are
+// already stored so a retry can resume without re-uploading completed parts.
+func (u *MewPocketUploader) receivedParts(ctx context.Context, uploadID, token string) (map[int]int64, error) {
+	body := map[string]any{"token": token}
+	var out struct {
+		Received []int `json:"received"`
+		Parts    []struct {
+			Number int   `json:"number"`
+			Size   int64 `json:"size"`
+		} `json:"parts"`
+	}
+	if err := u.postJSON(ctx, mewPocketLargeInit+"/"+url.PathEscape(uploadID)+"/parts", body, &out); err != nil {
+		return nil, err
+	}
+	res := make(map[int]int64, len(out.Parts))
+	for _, p := range out.Parts {
+		if p.Number > 0 && p.Size > 0 {
+			res[p.Number] = p.Size
+		}
+	}
+	return res, nil
 }
 
 // signParts asks the hub for presigned PUT URLs (re-signable: they expire).
@@ -762,7 +853,8 @@ func isRetryableMewPocketError(err error) bool {
 		strings.Contains(msg, "status 413") {
 		return false
 	}
-	if strings.Contains(msg, "status 5") || strings.Contains(msg, "send request") ||
+	if strings.Contains(msg, "status 5") || strings.Contains(msg, "HTTP 5") ||
+		strings.Contains(msg, "HTTP 429") || strings.Contains(msg, "send request") ||
 		strings.Contains(msg, "read response") {
 		return true
 	}

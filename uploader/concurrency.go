@@ -25,6 +25,9 @@ const (
 	// guarantees buffer exhaustion at every session-end burst. Each node
 	// keeping 2 in flight + the tus-create retry/backoff spreads the load.
 	defaultUploadgConcurrency = 2
+	// defaultMewPocketConcurrency caps parallel uploads per node to our own
+	// MewPocket hub so 5 recorders + node-6 cannot overwhelm it simultaneously.
+	defaultMewPocketConcurrency = 6
 )
 
 var (
@@ -46,6 +49,7 @@ var (
 		// Master-archive tier (see defaultUploadgConcurrency above).
 		"Uploadg":      make(chan struct{}, defaultUploadgConcurrency),
 		"GoFileMaster": make(chan struct{}, 4),
+		"MewPocket":    make(chan struct{}, defaultMewPocketConcurrency),
 		// Image upload hosts (thumbnails, sprites, previews)
 		"Catbox":         make(chan struct{}, defaultHostConcurrency),
 		"Pixhost":        make(chan struct{}, defaultHostConcurrency),

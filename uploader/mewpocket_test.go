@@ -2,6 +2,7 @@ package uploader
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -570,5 +572,148 @@ func TestDeleteMasterFileRefusesNonVideoAssets(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "refusing to delete non-video file") {
 			t.Fatalf("DeleteMasterFile(%q) = %v, want non-video refusal", protected, err)
 		}
+	}
+}
+
+func TestMewPocketConcurrencyCapRegistered(t *testing.T) {
+	hostSemMu.RLock()
+	sem := hostSems["MewPocket"]
+	hostSemMu.RUnlock()
+	if sem == nil {
+		t.Fatal("MewPocket must be registered in hostSems so uploads cannot fan out unboundedly")
+	}
+	if cap(sem) != defaultMewPocketConcurrency {
+		t.Fatalf("MewPocket semaphore cap = %d, want %d", cap(sem), defaultMewPocketConcurrency)
+	}
+}
+
+func TestMewPocketMaxFileSizeReadsHubConfig(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/config" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"maxFileSize":20971520,"maxUploadSize":17179869184}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("MEWPOCKET_MAX_FILE", "")
+	u := newTestMewPocketUploader(t, srv.URL, "uh")
+	if got := u.MaxFileSize(); got != 17179869184 {
+		t.Fatalf("MaxFileSize() from hub config = %d, want 17179869184 (16 GiB)", got)
+	}
+	t.Setenv("MEWPOCKET_MAX_FILE", "4gb")
+	if got := u.MaxFileSize(); got != 4<<30 {
+		t.Fatalf("MaxFileSize() with explicit env = %d, want %d", got, int64(4<<30))
+	}
+}
+
+func TestMewPocketLargeResumesAndResignsOn403(t *testing.T) {
+	clearTimedDisablesForTest()
+	var (
+		mu        sync.Mutex
+		initCalls int
+		puts      = map[string]int{}
+		resigned  []int
+		srvURL    string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/config":
+			_, _ = w.Write([]byte(`{"maxFileSize":1024,"maxUploadSize":10485760}`))
+		case r.URL.Path == "/api/hf/uploads":
+			mu.Lock()
+			initCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"uploadId":"sid1","token":"tok1","partSize":4096}`))
+		case r.URL.Path == "/api/hf/uploads/sid1/parts":
+			var req struct {
+				Numbers []int `json:"numbers"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if len(req.Numbers) == 0 {
+				// Resume query: part 1 already landed on the hub.
+				_, _ = w.Write([]byte(`{"received":[1],"parts":[{"number":1,"size":4096}]}`))
+				return
+			}
+			mu.Lock()
+			resigned = append(resigned, req.Numbers...)
+			mu.Unlock()
+			parts := make([]map[string]any, 0, len(req.Numbers))
+			for _, n := range req.Numbers {
+				ver := "v1"
+				if len(req.Numbers) == 1 && n == 2 {
+					ver = "v2"
+				}
+				parts = append(parts, map[string]any{
+					"number": n,
+					"url":    fmt.Sprintf("%s/put/%d/%s", srvURL, n, ver),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"parts": parts})
+		case strings.HasPrefix(r.URL.Path, "/put/"):
+			key := r.URL.Path
+			mu.Lock()
+			puts[key]++
+			count := puts[key]
+			mu.Unlock()
+			// Part 2 v1 expires (403) once -> must re-sign to v2.
+			if key == "/put/2/v1" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("expired"))
+				return
+			}
+			// Part 2 v2 returns 502 once on first PUT? Return 200 to prove re-sign works cleanly.
+			_ = count
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/api/hf/uploads/sid1/complete":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"ready","url":"` + srvURL + `/files/resumed.mp4"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.mp4")
+	if err := os.WriteFile(path, make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	u := newTestMewPocketUploader(t, srv.URL, "uh")
+	link, err := u.Upload(path)
+	if err != nil {
+		t.Fatalf("upload failed: %v", err)
+	}
+	if !strings.HasSuffix(link, "/files/resumed.mp4") {
+		t.Fatalf("unexpected link %q", link)
+	}
+	mu.Lock()
+	gotInit := initCalls
+	gotP1 := puts["/put/2/v1"]
+	gotP2 := puts["/put/2/v2"]
+	gotResigned := append([]int(nil), resigned...)
+	puts = map[string]int{}
+	resigned = nil
+	mu.Unlock()
+	if gotInit != 1 {
+		t.Fatalf("expected 1 init call, got %d", gotInit)
+	}
+	if gotP1 != 1 || gotP2 != 1 {
+		t.Fatalf("expected part 2 to hit 403 once then re-sign to v2, p1=%d p2=%d resigned=%v", gotP1, gotP2, gotResigned)
+	}
+
+	// Verify explicit resume skips already-received part 1.
+	session := mewPocketUploadSession{uploadID: "sid1", token: "tok1", partSize: 4096}
+	if _, err := u.uploadLarge(path, 8192, "deadbeef", &session, nil); err != nil {
+		t.Fatalf("resumed upload failed: %v", err)
+	}
+	mu.Lock()
+	resumedP1 := puts["/put/1/v1"]
+	mu.Unlock()
+	if resumedP1 != 0 {
+		t.Fatalf("resumed upload must skip already-received part 1, count=%d", resumedP1)
 	}
 }

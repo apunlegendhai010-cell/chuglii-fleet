@@ -1273,7 +1273,7 @@ func goFileContentID(link string) string {
 // fails. Deletion is best effort — GoFile also expires untouched files on its
 // own, and the copy is worthless once Uploadg has the recording.
 func cleanupGoFileMaster(job *database.ProcessingJob, localPath string, logf, warnf func(string, ...any)) {
-	if strings.TrimSpace(os.Getenv("MEWPOCKET_DELETE_AFTER_FANOUT")) == "0" {
+	if strings.TrimSpace(os.Getenv("GOFILE_DELETE_AFTER_FANOUT")) == "0" {
 		return
 	}
 	if job == nil || job.FileHash == "" {
