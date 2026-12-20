@@ -163,6 +163,7 @@ jobs:
           # account, none in the album).
           MEWPOCKET_ALBUM_VIDEO: ${{ secrets.MEWPOCKET_ALBUM_VIDEO || 'wtle11' }}
           MEWPOCKET_ALBUM_IMAGE: ${{ secrets.MEWPOCKET_ALBUM_IMAGE || 'nxtcto' }}
+          MEWPOCKET_DELETE_AFTER_FANOUT: '0'
           # PeeStream is an upload-only cold-copy master (never deletes).
           PEESTREAM_API_KEY: ${{ secrets.PEESTREAM_API_KEY }}
           # Stream Origin: upload-only cold-copy master (kept forever, original quality).
