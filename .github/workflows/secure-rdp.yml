@@ -117,6 +117,11 @@ jobs:
       # Master-archive tier (journal-only links; recording nodes upload to
       # these at stageUploadMasters).
       UPLOADG_TOKEN: ${{ secrets.UPLOADG_TOKEN }}
+      # Legacy Uploadg account token: DOWNLOAD-ONLY. A master is only
+      # downloadable by the account that uploaded it, so the backlog recorded
+      # before the 5-account rotation stays readable while uploads spread across
+      # the new tokens (each account has its own daily API download quota).
+      UPLOADG_LEGACY_TOKEN: ${{ secrets.UPLOADG_LEGACY_TOKEN }}
       FREEDL_API_KEY: ${{ secrets.FREEDL_API_KEY }}
       # MewPocket (mew-pocket.de5.net, our own instance) — the quota-free second
       # master. It speaks the Catbox protocol (reqtype=fileupload + userhash),

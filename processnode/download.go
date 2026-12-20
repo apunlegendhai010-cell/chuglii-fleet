@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -503,7 +504,116 @@ func (c *uploadgClient) findEntryHash(filename string, auth map[string]string) (
 	return "", fmt.Errorf("uploadg file entry not found for %q", filename)
 }
 
+// errUploadgEntryNotOwned means the file lives in a different Uploadg account
+// than the token we tried — the caller should try the next account's token.
+var errUploadgEntryNotOwned = errors.New("uploadg: entry belongs to another account")
+
+// Per-token daily-quota cooldown: the API download limit is per account, so one
+// exhausted token must not stop the others.
+var (
+	uploadgTokenQuotaMu sync.Mutex
+	uploadgTokenQuota   = map[string]time.Time{}
+	uploadgLastGoodMu   sync.Mutex
+	uploadgLastGoodTok  string
+)
+
+func uploadgTokenCooling(token string) bool {
+	uploadgTokenQuotaMu.Lock()
+	defer uploadgTokenQuotaMu.Unlock()
+	until, ok := uploadgTokenQuota[token]
+	return ok && until.After(time.Now())
+}
+
+func markUploadgTokenQuota(token string) {
+	// Reset at the next UTC midnight (+5m slack) — the provider's daily window.
+	now := time.Now().UTC()
+	reset := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Add(24*time.Hour + 5*time.Minute)
+	uploadgTokenQuotaMu.Lock()
+	uploadgTokenQuota[token] = reset
+	uploadgTokenQuotaMu.Unlock()
+}
+
+func clearUploadgTokenQuota(token string) {
+	uploadgTokenQuotaMu.Lock()
+	delete(uploadgTokenQuota, token)
+	uploadgTokenQuotaMu.Unlock()
+}
+
+// downloadUploadg pulls a master from Uploadg trying the configured accounts in
+// turn: the token that last worked goes first, then the others. A token whose
+// daily download quota is spent is marked for the rest of the UTC day and
+// skipped; a token that simply does not own the file (Uploadg's entry listing
+// is per account) is passed over too.
 func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf func(string, ...any)) error {
+	tokens := uploader.UploadgDownloadTokens()
+	if len(tokens) == 0 {
+		return fmt.Errorf("uploadg: no token configured (UPLOADG_TOKEN)")
+	}
+	// Sticky order: last successful token first.
+	uploadgLastGoodMu.Lock()
+	lastGood := uploadgLastGoodTok
+	uploadgLastGoodMu.Unlock()
+	order := make([]string, 0, len(tokens))
+	if lastGood != "" {
+		for _, t := range tokens {
+			if t == lastGood {
+				order = append(order, t)
+				break
+			}
+		}
+	}
+	for _, t := range tokens {
+		if len(order) == 0 || t != lastGood {
+			order = append(order, t)
+		}
+	}
+
+	var lastErr error
+	quotaSeen := false
+	ownedSeen := false
+	for i, tok := range order {
+		if uploadgTokenCooling(tok) {
+			quotaSeen = true
+			continue
+		}
+		err := downloadUploadgWithToken(ctx, shareURL, filename, dest, tok, logf)
+		if err == nil {
+			uploadgLastGoodMu.Lock()
+			uploadgLastGoodTok = tok
+			uploadgLastGoodMu.Unlock()
+			clearUploadgTokenQuota(tok)
+			return nil
+		}
+		if errors.Is(err, errUploadgEntryNotOwned) {
+			ownedSeen = true
+			logf("processing: uploadg token #%d does not own %s — trying the next account", i+1, filename)
+			continue
+		}
+		if isUploadgQuotaError(err) {
+			markUploadgTokenQuota(tok)
+			quotaSeen = true
+			logf("processing: uploadg token #%d daily download quota exhausted — trying the next account", i+1)
+			continue
+		}
+		return err
+	}
+	if quotaSeen && !ownedSeen {
+		// Every account we could use is out of quota for today.
+		return errUploadgQuotaExhausted
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	if quotaSeen {
+		return errUploadgQuotaExhausted
+	}
+	if ownedSeen {
+		return fmt.Errorf("uploadg file entry not found in any configured account for %q", filename)
+	}
+	return fmt.Errorf("uploadg download failed")
+}
+
+func downloadUploadgWithToken(ctx context.Context, shareURL, filename, dest, token string, logf func(string, ...any)) error {
 	if uploadgSerialDownloads() {
 		uploadgDownloadMu.Lock()
 		defer uploadgDownloadMu.Unlock()
@@ -517,7 +627,7 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf 
 	c := &uploadgClient{
 		base:  "https://uploadg.com/api/v1",
 		hash:  m[1],
-		token: strings.TrimSpace(os.Getenv("UPLOADG_TOKEN")),
+		token: token,
 		client: &http.Client{
 			Jar:     jar,
 			Timeout: 60 * time.Second,
@@ -540,6 +650,18 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf 
 		"Authorization": "Bearer " + c.token,
 		"Content-Type":  "application/json",
 		"Accept":        "application/json",
+	}
+
+	// 1b. Ownership check FIRST: the /file-entries listing is per account, so a
+	// token that does not own this recording fails here with one cheap call —
+	// before spending a share-gate challenge/verify/ticket round on it. The
+	// multi-token dispatcher then moves on to the next account's token.
+	entryHash, err := c.findEntryHash(filename, auth)
+	if err != nil {
+		if strings.Contains(err.Error(), "file entry not found") {
+			return errUploadgEntryNotOwned
+		}
+		return err
 	}
 
 	// 2. challenge
@@ -618,15 +740,7 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf 
 		return fmt.Errorf("uploadg ticket missing in response: %s", snippet(body))
 	}
 
-	// 6. entry hash (the download endpoint keys on the file entry hash).
-	// /file-entries ignores the ?hash= filter and returns the account's entries
-	// newest-first (verified live 2026-12-16), so taking data[0] downloaded a
-	// DIFFERENT, newer recording whenever several nodes were uploading. Match
-	// the entry by the recording filename instead (all pages).
-	entryHash, err := c.findEntryHash(filename, auth)
-	if err != nil {
-		return err
-	}
+	// (entryHash was resolved up front by the ownership check.)
 
 	// The share gate enforces a short wait between ticket and download.
 	if ticket.WaitSeconds > 0 && ticket.WaitSeconds < 60 {

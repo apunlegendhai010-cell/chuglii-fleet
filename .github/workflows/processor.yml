@@ -143,6 +143,11 @@ jobs:
           DATABASE_PASSWORD: ${{ secrets.DATABASE_PASSWORD }}
           DISABLED_UPLOAD_HOSTS: ${{ secrets.DISABLED_UPLOAD_HOSTS }}
           UPLOADG_TOKEN: ${{ secrets.UPLOADG_TOKEN }}
+          # Legacy Uploadg account token: DOWNLOAD-ONLY. A master is only
+          # downloadable by the account that uploaded it, so the backlog recorded
+          # before the 5-account rotation stays readable while uploads spread across
+          # the new tokens (each account has its own daily API download quota).
+          UPLOADG_LEGACY_TOKEN: ${{ secrets.UPLOADG_LEGACY_TOKEN }}
           ORIGRID_API_KEY: ${{ secrets.ORIGRID_API_KEY }}
           FREEDL_API_KEY: ${{ secrets.FREEDL_API_KEY }}
           # MewPocket transfer tier. Downloading a master needs nothing (links in

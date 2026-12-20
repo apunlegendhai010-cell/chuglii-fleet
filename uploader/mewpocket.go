@@ -840,13 +840,6 @@ func DeleteMasterFile(link string) error {
 	return u.Delete([]string{name})
 }
 
-// UploadgTokenConfigured reports whether the permanent archive tier can be
-// written from this process, i.e. whether a MewPocket-only master can be
-// promoted to Uploadg before its transfer copy is deleted.
-func UploadgTokenConfigured() bool {
-	return strings.TrimSpace(os.Getenv("UPLOADG_TOKEN")) != ""
-}
-
 // rotateAlbum creates a new album seeded with the given file (MewPocket's
 // createalbum needs at least one file) and publishes its short id fleet-wide.
 // Title: the old album's title plus a date stamp, read from the public album API.

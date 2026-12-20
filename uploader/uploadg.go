@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,15 +32,58 @@ import (
 var uploadgAPIBase = "https://uploadg.com/api/v1"
 
 // UploadgUploader uploads master-archive copies to uploadg.com.
+//
+// One uploader may hold SEVERAL accounts' tokens ("id|secret", comma separated
+// in UPLOADG_TOKEN / UPLOADG_TOKENS). The daily API download quota and the
+// pending-upload buffer are per account, so uploads round-robin across tokens
+// and a credential rejected (401/403) rotates to the next one instead of
+// failing the upload outright.
 type UploadgUploader struct {
-	token  string
+	mu     sync.Mutex
+	tokens []string
+	idx    int
+	token  string // active token (kept in sync with tokens[idx] for the call sites)
 	client *http.Client
+}
+
+// rotateToken advances to the next configured token. Returns false when only
+// one token exists (nothing to rotate to).
+func (u *UploadgUploader) rotateToken() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.tokens) < 2 {
+		return false
+	}
+	u.idx = (u.idx + 1) % len(u.tokens)
+	u.token = u.tokens[u.idx]
+	return true
+}
+
+// rotateUploadToken is called at the start of an upload so consecutive uploads
+// spread across accounts (each has its own pending-upload buffer).
+func (u *UploadgUploader) rotateUploadToken() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.tokens) < 2 {
+		return
+	}
+	u.idx = (u.idx + 1) % len(u.tokens)
+	u.token = u.tokens[u.idx]
 }
 
 // NewUploadgUploader creates a new Uploadg uploader instance.
 func NewUploadgUploader(token string) *UploadgUploader {
+	tokens := parseUploadgTokenList(token)
+	if len(tokens) == 0 {
+		tokens = UploadgTokens()
+	}
+	active := ""
+	if len(tokens) > 0 {
+		active = tokens[0]
+	}
 	return &UploadgUploader{
-		token: strings.TrimSpace(token),
+		tokens: tokens,
+		token:  active,
 		client: &http.Client{
 			Timeout: 120 * time.Minute,
 			Transport: &http.Transport{
@@ -83,6 +127,9 @@ func (u *UploadgUploader) UploadForArchive(filePath string, progress ProgressFun
 }
 
 func (u *UploadgUploader) uploadWithWait(filePath string, progress ProgressFunc, wait time.Duration) (string, error) {
+	// Spread consecutive uploads across the configured accounts (separate
+	// pending-upload buffers, separate upload concurrency).
+	u.rotateUploadToken()
 	if u.token == "" {
 		return "", fmt.Errorf("Uploadg token not configured")
 	}
@@ -109,7 +156,13 @@ func (u *UploadgUploader) uploadWithWait(filePath string, progress ProgressFunc,
 			continue
 		}
 		if isUploadAuthError(err) {
-			return "", lastErr // bad token won't fix itself within a run
+			// A rejected credential rotates to the next account's token; only
+			// when no other token is left does the upload fail.
+			if u.rotateToken() {
+				lastErr = nil
+				continue
+			}
+			return "", lastErr
 		}
 	}
 	return "", lastErr
@@ -227,4 +280,16 @@ func (u *UploadgUploader) finishUpload(entryID int64) (string, error) {
 		return "", fmt.Errorf("uploadg: shareable link unexpectedly expires at %s (policy change?)", *sl.Link.ExpiresAt)
 	}
 	return "https://uploadg.com/drive/s/" + sl.Link.Hash, nil
+}
+
+// parseUploadgTokenList splits a comma-separated token list (also tolerates a
+// single token or an empty string).
+func parseUploadgTokenList(raw string) []string {
+	var out []string
+	for _, t := range strings.Split(raw, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
