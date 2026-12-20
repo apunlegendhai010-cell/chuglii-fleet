@@ -21,12 +21,6 @@ on:
         type: string
         default: 'none'
 
-# Serialize runs without cancelling the predecessor: a self-chained successor
-# used to cancel its parent mid-checkpoint-commit with cancel-in-progress: true.
-concurrency:
-  group: scrapers-auto-sync
-  cancel-in-progress: false
-
 jobs:
   guard:
     name: Check Scraper Kill Switch

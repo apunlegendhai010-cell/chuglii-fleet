@@ -74,7 +74,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for attempt in 1 2 3; do
-            if gh workflow run fleet.yml                  --repo "$GITHUB_REPOSITORY"                  --ref "${GITHUB_REF_NAME:-main}"                  -f triggered_by=self-chain; then
+            if gh workflow run fleet.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}" -f triggered_by=self-chain; then
               echo "Next fleet session queued"
               exit 0
             fi
