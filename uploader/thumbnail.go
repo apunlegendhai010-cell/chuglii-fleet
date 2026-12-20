@@ -62,9 +62,25 @@ func resetPixhostServerErrors() {
 // NewThumbnailUploader creates a new Pixhost.to thumbnail uploader.
 // apiKey parameter is ignored (Pixhost doesn't require API keys)
 func NewThumbnailUploader(apiKey string) *ThumbnailUploader {
+	// DohDialContext instead of the OS resolver: on a GitHub Windows runner a
+	// transient DNS blip answered "dial tcp: lookup api.pixhost.to: no such
+	// host" for every thumbnail upload (2026-12-20 04:25Z) while the host was
+	// up — DoH resolution keeps the preferred image host usable.
 	return &ThumbnailUploader{
 		apiKey: apiKey,
-		client: newNoProxyClient(2 * time.Minute),
+		client: &http.Client{
+			Timeout: 2 * time.Minute,
+			Transport: &http.Transport{
+				Proxy:                 nil,
+				DialContext:           DohDialContext,
+				MaxIdleConns:          100,
+				MaxIdleConnsPerHost:   10,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   15 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+				ResponseHeaderTimeout: 60 * time.Second,
+			},
+		},
 	}
 }
 
