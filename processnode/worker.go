@@ -1273,7 +1273,7 @@ func promoteSoleMasterToUploadg(job *database.ProcessingJob, localPath string, l
 		logf("processing: %s kept on MewPocket (no local master to promote)", job.Filename)
 		return false
 	}
-	up := uploader.NewUploadgUploader(os.Getenv("UPLOADG_TOKEN"))
+	up := uploader.NewUploadgUploader(strings.Join(uploader.UploadgTokens(), ","))
 	// This upload is the only path to a permanent master for the recording, so
 	// it waits for a free Uploadg slot (up to 15 min) instead of reporting the
 	// host busy after the default 2 minutes — that is what stranded the copy on

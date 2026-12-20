@@ -65,7 +65,7 @@ import (
 // master back (no download quota, Range/resume). Its links are master-only for
 // exactly the same reason Uploadg's are: /files/<name> is a download page, not
 // a player.
-var MasterHosts = []string{"Uploadg", "MewPocket", "GoFileMaster"}
+var MasterHosts = []string{"Uploadg", "GoFileMaster", "MewPocket"}
 
 // LegacyMasterHosts are retired archive-tier hosts. Never uploaded to
 // anymore, but their existing journal links remain master-only.
@@ -145,7 +145,7 @@ type MastersUploader struct {
 // NewMastersUploader builds the archive-tier uploader set from env.
 func NewMastersUploader() *MastersUploader {
 	return &MastersUploader{
-		uploadg:   NewUploadgUploader(os.Getenv("UPLOADG_TOKEN")),
+		uploadg:   NewUploadgUploader(strings.Join(UploadgTokens(), ",")),
 		freedl:    NewFreedlUploader(),
 		mewPocket: NewMewPocketUploader(),
 		goFile:    NewGoFileMasterUploader(),
@@ -226,9 +226,10 @@ func (m *MastersUploader) UploadTo(filePath string, hosts []string) []UploadResu
 
 // ─── single-copy archive plan ───────────────────────────────────────────────
 //
-// POLICY (user decision 2026-12-18): never store two archive copies of the same
-// recording. Uploadg stays the permanent archive; MewPocket captures the
-// recording ONLY when Uploadg cannot take it:
+// POLICY (user decision 2026-12-20): one archive copy per recording, in fixed
+// priority: Uploadg (multi-account token rotation) -> GoFileMaster ->
+// MewPocket (last-resort third fallback). Earlier MewPocket/Uploadg swap during
+// Uploadg's download-quota outage is retired.
 //
 //	wave 1: Uploadg (or MewPocket while Uploadg's DOWNLOAD quota is exhausted)
 //	wave 2: the other host, only if wave 1 archived nothing
@@ -258,14 +259,12 @@ func (m *MastersUploader) ArchiveWaves(size int64, uploadgBlocked bool) [][]stri
 		return false
 	}
 
-	// Order matters and flips with the Uploadg download-quota breaker:
-	//   healthy : Uploadg (permanent archive) -> MewPocket -> GoFileMaster (last-resort fallback)
-	//   blocked : MewPocket -> GoFileMaster (both masters unavailable for reads) ->
-	//             Uploadg (uploads still work, downloads are refused)
-	order := []string{"Uploadg", "MewPocket", "GoFileMaster"}
-	if uploadgBlocked {
-		order = []string{"MewPocket", "GoFileMaster", "Uploadg"}
-	}
+	// Fixed operator priority (2026-12-20): Uploadg first (permanent archive,
+	// multi-account token rotation), then GoFileMaster, then MewPocket as the
+	// third and last fallback. The Uploadg download-quota state no longer swaps
+	// the archive order; keeping the permanent archive first is the rule.
+	_ = uploadgBlocked
+	order := []string{"Uploadg", "GoFileMaster", "MewPocket"}
 	var waves [][]string
 	for _, h := range order {
 		if has(h) {

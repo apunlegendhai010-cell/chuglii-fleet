@@ -14,22 +14,17 @@ import (
 // account has its own 10 GB pending-upload buffer, which is why uploads also
 // spread across them.
 func UploadgTokens() []string {
-	raw := strings.TrimSpace(os.Getenv("UPLOADG_TOKENS"))
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("UPLOADG_TOKEN"))
-	}
-	if raw == "" {
-		return nil
-	}
 	var out []string
 	seen := map[string]bool{}
-	for _, t := range strings.Split(raw, ",") {
-		t = strings.TrimSpace(t)
-		if t == "" || seen[t] {
-			continue
+	for _, raw := range []string{os.Getenv("UPLOADG_TOKENS"), os.Getenv("UPLOADG_TOKEN")} {
+		for _, t := range strings.Split(raw, ",") {
+			t = strings.TrimSpace(t)
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			out = append(out, t)
 		}
-		seen[t] = true
-		out = append(out, t)
 	}
 	return out
 }
@@ -55,17 +50,15 @@ func UploadgDownloadTokens() []string {
 	for _, t := range out {
 		seen[t] = true
 	}
-	raw := strings.TrimSpace(os.Getenv("UPLOADG_LEGACY_TOKENS"))
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("UPLOADG_LEGACY_TOKEN"))
-	}
-	for _, t := range strings.Split(raw, ",") {
-		t = strings.TrimSpace(t)
-		if t == "" || seen[t] {
-			continue
+	for _, raw := range []string{os.Getenv("UPLOADG_LEGACY_TOKENS"), os.Getenv("UPLOADG_LEGACY_TOKEN")} {
+		for _, t := range strings.Split(raw, ",") {
+			t = strings.TrimSpace(t)
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			out = append(out, t)
 		}
-		seen[t] = true
-		out = append(out, t)
 	}
 	return out
 }

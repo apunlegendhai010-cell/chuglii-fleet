@@ -319,7 +319,7 @@ func TestHxfileFreeDLRetiredFromActiveMasters(t *testing.T) {
 	// 2026-12-19: GoFileMaster joins as the quota-free transfer tier (verified
 	// machine-downloadable from a fleet runner: 206 + Content-Range on the
 	// resolved direct link).
-	want := []string{"Uploadg", "MewPocket", "GoFileMaster"}
+	want := []string{"Uploadg", "GoFileMaster", "MewPocket"}
 	if len(MasterHosts) != len(want) {
 		t.Fatalf("active master hosts = %v, want %v", MasterHosts, want)
 	}

@@ -92,17 +92,13 @@ func (p *Pipeline) stageUploadMasters(ch *Channel) error {
 	var results []uploader.UploadResult
 	var mu2 sync.Mutex
 
-	// One copy only: waves are tried in order and the first wave that archives
-	// the file ends the stage. While Uploadg's DOWNLOAD quota is exhausted the
-	// waves are swapped so the copy lands where node-6 can actually read it
-	// (uploads to Uploadg keep working during that outage, which is how 17 h of
-	// unreadable masters piled up on 2026-12-18).
-	//
-	// If the primary masters (Uploadg and MewPocket) cannot take the recording,
-	// ArchiveWaves falls back to GoFileMaster (quota-free direct links).
+	// One copy only: waves are tried in fixed priority and the first wave that
+	// archives the file ends the stage: Uploadg (multi-account token rotation)
+	// -> GoFileMaster -> MewPocket (third/last fallback). The Uploadg download
+	// quota state does NOT swap the order anymore.
 	uploadgBlocked := server.UploadgDownloadQuotaArmed()
 	if uploadgBlocked {
-		ch.Info("master: %s — Uploadg download quota outage is live, archiving to MewPocket (GoFileMaster fallback) instead", filename)
+		ch.Info("master: %s — Uploadg download quota outage is live; archive priority stays Uploadg -> GoFileMaster -> MewPocket", filename)
 	}
 	waves := mu.ArchiveWaves(fileSize, uploadgBlocked)
 	if len(waves) == 0 {
