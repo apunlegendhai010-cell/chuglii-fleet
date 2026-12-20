@@ -42,7 +42,7 @@
 #                             the Actions cache + runner-local archive.
 # =============================================================================
 #
-# Repository: https://github.com/apunlegendhai010-cell/chuglii-backend
+# Repository: https://github.com/apunlegendhai010-cell/chuglii-fleet
 # This workflow runs from the single fleet repo; the Supabase stack lives in
 # infra/supabase/ (relocated from the retired chuglii-supabase repo).
 # CF_TUNNEL_DOMAIN / HF_REPO are Actions variables on this repository.

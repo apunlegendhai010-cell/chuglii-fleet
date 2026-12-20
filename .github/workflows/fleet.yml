@@ -23,8 +23,6 @@ on:
         required: false
         type: string
         default: ''
-  schedule:
-    - cron: '0 */6 * * *'
 
 concurrency:
   group: chuglii-fleet

@@ -353,8 +353,8 @@ const ghJson = async (args) => JSON.parse(await gh(args));
 // probing names nothing registered.
 function rosterRepos() {
   // Single-repo fleet: all recorder/processor/supabase/scraper workflows live
-  // in chuglii-backend; per-node jobs are identified by matrix job name.
-  return ["chuglii-backend"];
+  // in chuglii-fleet; per-node jobs are identified by matrix job name.
+  return ["chuglii-fleet"];
 }
 
 async function sectionActions() {

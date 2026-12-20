@@ -72,7 +72,7 @@ function serviceConfigs(env) {
   // jobs (5 recorders + 5 processors + supabase + scraper).
   if (!env.GITHUB_TOKEN) return [];
   const owner = requireOwner(env, "serviceConfigs");
-  const repo = env.FLEET_REPO || "chuglii-backend";
+  const repo = env.FLEET_REPO || "chuglii-fleet";
   const token = env.GITHUB_TOKEN;
   return [
     { owner, repo, token, workflow: "fleet.yml", branch: "main",
