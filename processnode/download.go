@@ -517,6 +517,24 @@ var (
 	uploadgLastGoodTok  string
 )
 
+// earliestCooldownToken returns the cooling token whose cooldown ends first.
+func earliestCooldownToken(order []string) (string, bool) {
+	uploadgTokenQuotaMu.Lock()
+	defer uploadgTokenQuotaMu.Unlock()
+	best := ""
+	var bestUntil time.Time
+	for _, t := range order {
+		until, ok := uploadgTokenQuota[t]
+		if !ok {
+			continue
+		}
+		if best == "" || until.Before(bestUntil) {
+			best, bestUntil = t, until
+		}
+	}
+	return best, best != ""
+}
+
 func uploadgTokenCooling(token string) bool {
 	uploadgTokenQuotaMu.Lock()
 	defer uploadgTokenQuotaMu.Unlock()
@@ -565,6 +583,23 @@ func downloadUploadg(ctx context.Context, shareURL, filename, dest string, logf 
 	for _, t := range tokens {
 		if len(order) == 0 || t != lastGood {
 			order = append(order, t)
+		}
+	}
+
+	// If every account is in quota cooldown, probe the one whose cooldown ends
+	// first: the provider's reset does not have to land on UTC midnight, and
+	// this function is only reached once per worker cooldown when the breaker is
+	// armed — answering "exhausted" without a request would re-arm the breaker
+	// and never re-test a recovered account until midnight UTC.
+	cooling := 0
+	for _, t := range order {
+		if uploadgTokenCooling(t) {
+			cooling++
+		}
+	}
+	if cooling == len(order) {
+		if tok, ok := earliestCooldownToken(order); ok {
+			clearUploadgTokenQuota(tok)
 		}
 	}
 

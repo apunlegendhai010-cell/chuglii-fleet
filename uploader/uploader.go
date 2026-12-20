@@ -689,6 +689,7 @@ func isUploadAuthError(err error) bool {
 		strings.Contains(msg, "invalid login") ||
 		strings.Contains(msg, "login failed") ||
 		strings.Contains(msg, "wrong auth") ||
+		strings.Contains(msg, "credentials rejected") ||
 		strings.Contains(msg, "key rejected") ||
 		strings.Contains(msg, "api_access_required")
 }

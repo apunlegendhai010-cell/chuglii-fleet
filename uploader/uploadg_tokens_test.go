@@ -25,25 +25,28 @@ func TestUploadgTokenParsingAndRotation(t *testing.T) {
 	}
 
 	u := NewUploadgUploader("800|aaa,801|bbb")
-	if u.token == "" {
-		t.Fatal("no active token")
+	first := u.rotateUploadToken()
+	if first == "" {
+		t.Fatal("rotateUploadToken must return the pinned token")
 	}
-	first := u.token
-	u.rotateUploadToken()
-	if u.token == first {
+	second := u.rotateUploadToken()
+	if second == first {
 		t.Fatal("rotateUploadToken must move to the next account")
 	}
-	second := u.token
-	if !u.rotateToken() {
-		t.Fatal("rotateToken must report a rotation with 2 tokens")
+	next, ok := u.nextToken(second)
+	if !ok || next == second {
+		t.Fatalf("nextToken(%q) = %q, %v — must rotate to the other account", second, next, ok)
 	}
-	if u.token == second {
-		t.Fatal("rotateToken must change the active token")
+	if next != first {
+		t.Fatalf("nextToken wrapped to %q, want %q (two accounts)", next, first)
 	}
 
 	// A single token ring never rotates.
 	single := NewUploadgUploader("800|only")
-	if single.rotateToken() {
-		t.Fatal("a single-token ring must not rotate")
+	if tok := single.rotateUploadToken(); tok != "800|only" {
+		t.Fatalf("single ring returned %q", tok)
+	}
+	if _, ok := single.nextToken("800|only"); ok {
+		t.Fatal("a single-token ring must not report another token")
 	}
 }

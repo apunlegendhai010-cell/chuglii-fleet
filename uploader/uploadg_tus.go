@@ -54,7 +54,7 @@ func uploadgRandomID() string {
 // POST /api/v1/tus/upload (create session) -> sequential PATCH chunks to the
 // Location URL -> POST /api/v1/tus/entries {uploadKey} to materialize the
 // file entry -> shareable link.
-func (u *UploadgUploader) uploadTUS(filePath string, fileSize int64, progress ProgressFunc) (string, error) {
+func (u *UploadgUploader) uploadTUS(filePath string, fileSize int64, token string, progress ProgressFunc) (string, error) {
 	base := filepath.Base(filePath)
 	ext := strings.TrimPrefix(filepath.Ext(base), ".")
 	mimeType := mime.TypeByExtension("." + ext)
@@ -74,7 +74,7 @@ func (u *UploadgUploader) uploadTUS(filePath string, fileSize int64, progress Pr
 		return "", fmt.Errorf("create tus request: %w", err)
 	}
 	createReq.Header.Set("User-Agent", defaultUserAgent)
-	createReq.Header.Set("Authorization", "Bearer "+u.token)
+	createReq.Header.Set("Authorization", "Bearer "+token)
 	createReq.Header.Set("Accept", "application/json")
 	createReq.Header.Set("Tus-Resumable", "1.0.0")
 	createReq.Header.Set("Upload-Length", strconv.FormatInt(fileSize, 10))
@@ -112,7 +112,7 @@ func (u *UploadgUploader) uploadTUS(filePath string, fileSize int64, progress Pr
 			}
 			return "", fmt.Errorf("read chunk at %d: %w", offset, rerr)
 		}
-		if err := u.tusPatchChunk(loc, buf[:n], offset); err != nil {
+		if err := u.tusPatchChunk(loc, buf[:n], offset, token); err != nil {
 			return "", err
 		}
 		offset += int64(n)
@@ -124,7 +124,7 @@ func (u *UploadgUploader) uploadTUS(filePath string, fileSize int64, progress Pr
 	// Materialize the Drive entry from the completed TUS session.
 	uploadKey := loc[strings.LastIndex(loc, "/")+1:]
 	body, _ := json.Marshal(map[string]string{"uploadKey": uploadKey})
-	er, err := u.authedJSON("POST", "/tus/entries", string(body))
+	er, err := u.authedJSON("POST", "/tus/entries", string(body), token)
 	if err != nil {
 		return "", fmt.Errorf("finalize tus upload: %w", err)
 	}
@@ -149,7 +149,7 @@ func (u *UploadgUploader) uploadTUS(filePath string, fileSize int64, progress Pr
 		!strings.EqualFold(local, up.FileEntry.Checksum) {
 		return "", fmt.Errorf("uploadg: checksum mismatch (local %s vs server %s)", local[:16], up.FileEntry.Checksum[:16])
 	}
-	return u.finishUpload(up.FileEntry.ID)
+	return u.finishUpload(up.FileEntry.ID, token)
 }
 
 // tusCreateWithRetry creates the TUS upload session, retrying the two
@@ -202,7 +202,7 @@ func tusCreateWithRetry(u *UploadgUploader, createReq *http.Request) (*http.Resp
 
 // tusPatchChunk sends one TUS PATCH and verifies the server advanced the
 // offset, retrying transient failures.
-func (u *UploadgUploader) tusPatchChunk(loc string, chunk []byte, offset int64) error {
+func (u *UploadgUploader) tusPatchChunk(loc string, chunk []byte, offset int64, token string) error {
 	var lastErr error
 	for attempt := 1; attempt <= 4; attempt++ {
 		if attempt > 1 {
@@ -210,7 +210,7 @@ func (u *UploadgUploader) tusPatchChunk(loc string, chunk []byte, offset int64) 
 			// A failed PATCH may still have reached the server. Ask for the
 			// authoritative offset before resending: if the server already
 			// has this whole chunk we are done.
-			if cur, herr := u.tusHeadOffset(loc); herr == nil {
+			if cur, herr := u.tusHeadOffset(loc, token); herr == nil {
 				if cur == offset+int64(len(chunk)) {
 					return nil
 				}
@@ -225,7 +225,7 @@ func (u *UploadgUploader) tusPatchChunk(loc string, chunk []byte, offset int64) 
 		}
 		req.ContentLength = int64(len(chunk))
 		req.Header.Set("User-Agent", defaultUserAgent)
-		req.Header.Set("Authorization", "Bearer "+u.token)
+		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Tus-Resumable", "1.0.0")
 		req.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
 		req.Header.Set("Content-Type", "application/offset+octet-stream")
@@ -261,13 +261,13 @@ func (u *UploadgUploader) tusPatchChunk(loc string, chunk []byte, offset int64) 
 }
 
 // tusHeadOffset asks the TUS server for the current Upload-Offset.
-func (u *UploadgUploader) tusHeadOffset(loc string) (int64, error) {
+func (u *UploadgUploader) tusHeadOffset(loc, token string) (int64, error) {
 	req, err := http.NewRequest("HEAD", loc, nil)
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("User-Agent", defaultUserAgent)
-	req.Header.Set("Authorization", "Bearer "+u.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Tus-Resumable", "1.0.0")
 	resp, err := u.client.Do(req)
 	if err != nil {

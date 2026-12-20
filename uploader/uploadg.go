@@ -46,29 +46,49 @@ type UploadgUploader struct {
 	client *http.Client
 }
 
-// rotateToken advances to the next configured token. Returns false when only
-// one token exists (nothing to rotate to).
-func (u *UploadgUploader) rotateToken() bool {
+// rotateUploadToken advances the round-robin cursor and RETURNS the token the
+// caller must use for its whole upload. The token is pinned by the caller (not
+// read from u.token mid-flight): two concurrent uploads on one uploader used to
+// race — one rotated the token while the other was between its upload and its
+// shareable-link call, so the link was requested from the wrong account.
+func (u *UploadgUploader) rotateUploadToken() string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if len(u.tokens) < 2 {
-		return false
+	if len(u.tokens) == 0 {
+		return ""
 	}
-	u.idx = (u.idx + 1) % len(u.tokens)
+	if len(u.tokens) > 1 {
+		u.idx = (u.idx + 1) % len(u.tokens)
+	}
 	u.token = u.tokens[u.idx]
-	return true
+	return u.token
 }
 
-// rotateUploadToken is called at the start of an upload so consecutive uploads
-// spread across accounts (each has its own pending-upload buffer).
-func (u *UploadgUploader) rotateUploadToken() {
+// nextToken returns the account token after prev (wrapping). ok is false when
+// there is only one configured account.
+func (u *UploadgUploader) nextToken(prev string) (string, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if len(u.tokens) < 2 {
-		return
+		return "", false
 	}
-	u.idx = (u.idx + 1) % len(u.tokens)
+	idx := u.idx
+	for i, t := range u.tokens {
+		if t == prev {
+			idx = i
+			break
+		}
+	}
+	u.idx = (idx + 1) % len(u.tokens)
 	u.token = u.tokens[u.idx]
+	return u.token, true
+}
+
+// tokenCount reports how many accounts the uploader holds.
+func (u *UploadgUploader) tokenCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return len(u.tokens)
 }
 
 // NewUploadgUploader creates a new Uploadg uploader instance.
@@ -128,9 +148,10 @@ func (u *UploadgUploader) UploadForArchive(filePath string, progress ProgressFun
 
 func (u *UploadgUploader) uploadWithWait(filePath string, progress ProgressFunc, wait time.Duration) (string, error) {
 	// Spread consecutive uploads across the configured accounts (separate
-	// pending-upload buffers, separate upload concurrency).
-	u.rotateUploadToken()
-	if u.token == "" {
+	// pending-upload buffers, separate upload concurrency) and PIN the token
+	// for this upload — every request of one attempt must use the same account.
+	tok := u.rotateUploadToken()
+	if tok == "" {
 		return "", fmt.Errorf("Uploadg token not configured")
 	}
 
@@ -140,41 +161,49 @@ func (u *UploadgUploader) uploadWithWait(filePath string, progress ProgressFunc,
 	}
 	defer release()
 
+	// Enough attempts to walk every account when credentials are rejected.
+	attempts := 3
+	if n := u.tokenCount(); n > attempts {
+		attempts = n
+	}
 	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
+	rejected := 1 // the starting token counts as tried
+	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 {
 			time.Sleep(uploadBackoff(attempt-2, lastErr))
 		}
-		link, err := u.uploadOnce(filePath, progress)
+		link, err := u.uploadOnce(filePath, tok, progress)
 		if err == nil {
 			return link, nil
 		}
 		lastErr = fmt.Errorf("upload file: %w", err)
 		if isUploadRateLimited(err) {
 			time.Sleep(uploadBackoff(attempt, err))
-			lastErr = nil
 			continue
 		}
 		if isUploadAuthError(err) {
-			// A rejected credential rotates to the next account's token; only
-			// when no other token is left does the upload fail.
-			if u.rotateToken() {
-				lastErr = nil
-				continue
+			if rejected >= u.tokenCount() {
+				return "", fmt.Errorf("uploadg: %w (all %d configured accounts rejected the credential)", lastErr, rejected)
 			}
-			return "", lastErr
+			next, ok := u.nextToken(tok)
+			if !ok {
+				return "", lastErr
+			}
+			rejected++
+			tok = next
+			continue
 		}
 	}
 	return "", lastErr
 }
 
-func (u *UploadgUploader) authedJSON(method, path, body string) (*http.Response, error) {
+func (u *UploadgUploader) authedJSON(method, path, body, token string) (*http.Response, error) {
 	req, err := http.NewRequest(method, uploadgAPIBase+path, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", defaultUserAgent)
-	req.Header.Set("Authorization", "Bearer "+u.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -182,13 +211,13 @@ func (u *UploadgUploader) authedJSON(method, path, body string) (*http.Response,
 	return u.client.Do(req)
 }
 
-func (u *UploadgUploader) uploadOnce(filePath string, progress ProgressFunc) (string, error) {
+func (u *UploadgUploader) uploadOnce(filePath, token string, progress ProgressFunc) (string, error) {
 	fi, err := os.Stat(filePath)
 	if err != nil {
 		return "", fmt.Errorf("stat file: %w", err)
 	}
 	if fi.Size() > uploadgDirectLimit {
-		return u.uploadTUS(filePath, fi.Size(), progress)
+		return u.uploadTUS(filePath, fi.Size(), token, progress)
 	}
 
 	// Step 1: upload (small files only — see uploadgDirectLimit).
@@ -205,7 +234,7 @@ func (u *UploadgUploader) uploadOnce(filePath string, progress ProgressFunc) (st
 		return "", fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("User-Agent", defaultUserAgent)
-	req.Header.Set("Authorization", "Bearer "+u.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", contentType)
 	req.ContentLength = contentLen
@@ -246,18 +275,22 @@ func (u *UploadgUploader) uploadOnce(filePath string, progress ProgressFunc) (st
 		return "", fmt.Errorf("uploadg: checksum mismatch (local %s vs server %s)", local[:16], up.FileEntry.Checksum[:16])
 	}
 
-	return u.finishUpload(up.FileEntry.ID)
+	return u.finishUpload(up.FileEntry.ID, token)
 }
 
 // finishUpload creates the public shareable link for an uploaded file entry
 // (the direct and TUS paths share this step).
-func (u *UploadgUploader) finishUpload(entryID int64) (string, error) {
+func (u *UploadgUploader) finishUpload(entryID int64, token string) (string, error) {
 	// Step 2: public shareable link (expires_at=null on free accounts).
-	lr, err := u.authedJSON("POST", fmt.Sprintf("/file-entries/%d/shareable-link", entryID), "{}")
+	lr, err := u.authedJSON("POST", fmt.Sprintf("/file-entries/%d/shareable-link", entryID), "{}", token)
 	if err != nil {
 		return "", fmt.Errorf("create shareable link: %w", err)
 	}
 	defer lr.Body.Close()
+	if lr.StatusCode == http.StatusUnauthorized || lr.StatusCode == http.StatusForbidden {
+		// Same classifier as the upload POST so the caller rotates accounts.
+		return "", fmt.Errorf("uploadg: credentials rejected (HTTP %d) on shareable link", lr.StatusCode)
+	}
 	if lr.StatusCode != http.StatusOK && lr.StatusCode != http.StatusCreated {
 		b, _ := io.ReadAll(io.LimitReader(lr.Body, 8192))
 		return "", fmt.Errorf("shareable link failed with status %d: %s", lr.StatusCode, string(b))
