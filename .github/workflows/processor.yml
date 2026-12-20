@@ -18,6 +18,10 @@ on:
         description: 'Source of the trigger'
         required: false
         default: ''
+      nodes:
+        description: 'Optional JSON array of processor node IDs (e.g. ["node-6a","node-6b"])'
+        required: false
+        default: ''
 
 concurrency:
   group: processor-node
@@ -27,9 +31,51 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 jobs:
+  # Resolve matrix shards once so single-node mode (default) and multi-node
+  # matrix mode share the exact same safe workflow. Set repo variable
+  # PROCESSOR_NODES='["node-6a","node-6b"]' (or pass input `nodes`) to scale.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      nodes: ${{ steps.cfg.outputs.nodes }}
+      leader: ${{ steps.cfg.outputs.leader }}
+      workers: ${{ steps.cfg.outputs.workers }}
+    steps:
+      - id: cfg
+        shell: pwsh
+        env:
+          INPUT_NODES: ${{ inputs.nodes }}
+          VAR_NODES: ${{ vars.PROCESSOR_NODES }}
+          FALLBACK_NODE: ${{ vars.NODE_ID || 'node-6' }}
+        run: |
+          $raw = $env:INPUT_NODES
+          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = $env:VAR_NODES }
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            $arr = @($env:FALLBACK_NODE)
+          } else {
+            $parsed = $raw | ConvertFrom-Json
+            if ($parsed -is [System.Array]) { $arr = @($parsed | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' }) }
+            else { $arr = @("$parsed".Trim()) }
+            if ($arr.Count -eq 0) { $arr = @($env:FALLBACK_NODE) }
+          }
+          $json = ($arr | ConvertTo-Json -Compress)
+          if ($arr.Count -eq 1 -and -not $json.StartsWith('[')) { $json = "[$json]" }
+          $leader = $arr[0]
+          $workers = if ($arr.Count -gt 1) { '3' } else { '5' }
+          "nodes=$json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "leader=$leader" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "workers=$workers" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Matrix nodes=$json leader=$leader workers=$workers"
+
   processor:
+    needs: prepare
     runs-on: windows-latest
     timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        node: ${{ fromJson(needs.prepare.outputs.nodes) }}
     permissions:
       contents: read
       actions: write
@@ -124,8 +170,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: D:/videos/cache
-          key: processor-masters-${{ runner.os }}-${{ github.run_id }}
+          key: processor-masters-${{ runner.os }}-${{ matrix.node }}-${{ github.run_id }}
           restore-keys: |
+            processor-masters-${{ runner.os }}-${{ matrix.node }}-
             processor-masters-${{ runner.os }}-
 
       # ── run ──────────────────────────────────────────────────────────────
@@ -135,7 +182,8 @@ jobs:
           SESSION_DURATION: '330m'
           PROCESSOR_MODE: 'true'
           REFRESH_COOKIES: 'false'
-          NODE_ID: ${{ vars.NODE_ID || 'node-6' }}
+          NODE_ID: ${{ matrix.node }}
+          PROCESSOR_MAINTENANCE_LEADER: ${{ matrix.node == needs.prepare.outputs.leader }}
           PROCESSOR_WORK_DIR: 'D:/videos'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
@@ -173,7 +221,7 @@ jobs:
           PROCESSOR_POLL_SECONDS: '20'
           PROCESSOR_MAX_ATTEMPTS: '5'
           PROCESSOR_RETRY_MINUTES: '10'
-          PROCESSOR_WORKERS: '5'
+          PROCESSOR_WORKERS: ${{ needs.prepare.outputs.workers }}
           PROCESSOR_JOB_TIMEOUT_MINUTES: '60'
           PROCESSOR_MIN_FREE_GB: '20'
           # Small on purpose: D:/videos/cache is persisted by actions/cache
@@ -194,26 +242,9 @@ jobs:
           PROCESSOR_TRANSCODE_CONCURRENCY: '1'
         run: ./.github/scripts/processor/run.ps1
 
-      # Chain the next session (queues behind this run via the concurrency
-      # group) so the node is continuously available; node-watchman is the
-      # backstop if this dispatch fails.
-      #
-      # `if: always()` — NOT `always() && !cancelled()`. The session watchdog
-      # ends each session by CANCELLING the job (observed 2026-12-17 on
-      # node-6: run 49890017367 hit its 5h50m window, was cancelled, and the
-      # `!cancelled()` guard skipped this step — the node sat dead for 3.5 h
-      # until the watchman's throttle unblocked). A graceful cancel is exactly
-      # when the chain MUST fire; the dispatch is a single short `gh` call so
-      # it completes before the runner tears down.
-      - name: 'Schedule · next session'
-        if: always()
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ./.github/scripts/processor/schedule-next.ps1
-
       # Persist the masters this session downloaded for the next one. Never
       # fatal: a cache that cannot be saved must not fail a working session.
+      # Keyed per matrix.node so sibling shards never collide on github.run_id.
       - name: 'Cache · save master archive'
         if: always()
         continue-on-error: true
@@ -223,13 +254,34 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: D:/videos/cache
-          key: processor-masters-${{ runner.os }}-${{ github.run_id }}
+          key: processor-masters-${{ runner.os }}-${{ matrix.node }}-${{ github.run_id }}
 
       # ── summary ──────────────────────────────────────────────────────────
       - name: 'Summary · session report'
         if: always()
         shell: pwsh
         env:
-          NODE_ID: ${{ vars.NODE_ID || 'node-6' }}
+          NODE_ID: ${{ matrix.node }}
           TRIGGERED_BY: ${{ inputs.triggered_by || 'manual' }}
         run: ./.github/scripts/processor/summary.ps1
+
+  # Chain the next session EXACTLY ONCE after all matrix shards finish (instead
+  # of firing once per shard). `if: always()` — NOT `always() && !cancelled()`
+  # — because the session watchdog ends each session by cancelling the job.
+  schedule-next:
+    needs: [prepare, processor]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: 'Source · checkout'
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          sparse-checkout: .github/scripts/processor
+      - name: 'Schedule · next session'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/processor/schedule-next.ps1

@@ -1,6 +1,12 @@
 package database
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestPermanentProcessingError(t *testing.T) {
 	permanent := []string{
@@ -22,5 +28,57 @@ func TestPermanentProcessingError(t *testing.T) {
 		if permanentProcessingError(m) {
 			t.Errorf("expected transient: %q", m)
 		}
+	}
+}
+
+func TestMultiNodeQueueGuards(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.RequestURI())
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/processing_queue"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"j1","filename":"a.mp4","attempts":5,"error":"HTTP 502","updated_at":"2020-01-01T00:00:00Z"}]`))
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.RawQuery, "status=eq.failed"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"j1"}]`))
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "test-key")
+
+	// Empty nodeID must be a safe no-op (never wipe sibling nodes' live jobs).
+	if err := c.RequeueProcessingJobs(""); err != nil {
+		t.Fatalf("empty RequeueProcessingJobs: %v", err)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("empty RequeueProcessingJobs must not send HTTP request, got %v", seen)
+	}
+
+	if err := c.RequeueProcessingJobs("node-6a"); err != nil {
+		t.Fatalf("RequeueProcessingJobs: %v", err)
+	}
+	if len(seen) != 1 || !strings.Contains(seen[0], "status=eq.processing") || !strings.Contains(seen[0], "claimed_by=eq.node-6a") {
+		t.Fatalf("RequeueProcessingJobs must scope to claimed_by=eq.node-6a, got %v", seen)
+	}
+
+	if err := c.ReleaseProcessingJob("j2", "node-6b", 1); err != nil {
+		t.Fatalf("ReleaseProcessingJob: %v", err)
+	}
+	last := seen[len(seen)-1]
+	if !strings.Contains(last, "id=eq.j2") || !strings.Contains(last, "status=eq.processing") || !strings.Contains(last, "claimed_by=eq.node-6b") {
+		t.Fatalf("ReleaseProcessingJob must guard status+claimed_by, got %s", last)
+	}
+
+	n, err := c.RequeueExhaustedProcessingJobs(5, time.Hour)
+	if err != nil || n != 1 {
+		t.Fatalf("RequeueExhaustedProcessingJobs = (%d, %v), want (1, nil)", n, err)
+	}
+	last = seen[len(seen)-1]
+	if !strings.Contains(last, "id=eq.j1") || !strings.Contains(last, "status=eq.failed") || !strings.Contains(last, "attempts=gte.5") {
+		t.Fatalf("RequeueExhaustedProcessingJobs PATCH must guard status=eq.failed&attempts=gte.5, got %s", last)
 	}
 }

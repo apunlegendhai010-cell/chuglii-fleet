@@ -1281,6 +1281,10 @@ func runProcessorNode(c *cli.Context) error {
 	if v := strings.TrimSpace(os.Getenv("PROCESSOR_ALERT_WEBHOOK")); v != "" {
 		cfg.AlertWebhook = v
 	}
+	if v := strings.TrimSpace(os.Getenv("PROCESSOR_MAINTENANCE_LEADER")); v != "" {
+		low := strings.ToLower(v)
+		cfg.MaintenanceLeader = !(low == "0" || low == "false" || low == "no" || low == "off")
+	}
 	// Session budget: a GitHub-hosted runner job is capped at ~6h, so stop
 	// cleanly a little before the deadline (the successor session picks up
 	// whatever is still queued in processing_queue).

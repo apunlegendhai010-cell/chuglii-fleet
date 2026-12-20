@@ -78,7 +78,12 @@ type Config struct {
 	// BacklogAlert sends PROCESSOR_ALERT_WEBHOOK when pending jobs exceed it.
 	BacklogAlert int
 	AlertWebhook string
-	Logger       Logger
+	// MaintenanceLeader controls whether this node runs the periodic queue
+	// maintenance loop (re-opening exhausted jobs and backlog alerts). Defaults
+	// to true for single-node mode; in multi-node/matrix mode only shard #1
+	// should enable it to avoid duplicate alerts and redundant sweeps.
+	MaintenanceLeader bool
+	Logger            Logger
 }
 
 // DefaultConfig returns the processing-node defaults.
@@ -101,6 +106,7 @@ func DefaultConfig() Config {
 		RecoverAfter:         time.Hour,
 		BacklogAlert:         25,
 		TranscodeConcurrency: 1,
+		MaintenanceLeader:    true,
 		Logger:               stdLogger{},
 	}
 }
@@ -166,22 +172,27 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("processor: Supabase not configured")
 	}
 
-	// A processing row present at session boot belongs to a dead session
-	// (the workflow concurrency group guarantees one processor session at a
-	// time) — put it straight back on the queue instead of waiting for the
-	// stale-claim timeout.
-	if err := client.RequeueProcessingJobs(); err != nil {
+	// Re-open ONLY rows left in status='processing' by THIS nodeID so a
+	// restarting matrix shard never steals active jobs from sibling nodes.
+	// Orphaned rows from dead nodes are recovered by the stale-claim timeout.
+	if err := client.RequeueProcessingJobs(cfg.NodeID); err != nil {
 		cfg.Logger.Warn("[%s] boot requeue of processing rows: %v", cfg.NodeID, err)
 	}
 	pruneCache(&cfg)
-	if n, rerr := client.RequeueExhaustedProcessingJobs(cfg.MaxAttempts, cfg.RecoverAfter); rerr != nil {
-		cfg.Logger.Warn("[%s] boot requeue of exhausted jobs: %v", cfg.NodeID, rerr)
-	} else if n > 0 {
-		cfg.Logger.Info("[%s] re-opened %d failed job(s) that exhausted their retries", cfg.NodeID, n)
+	if cfg.MaintenanceLeader {
+		if n, rerr := client.RequeueExhaustedProcessingJobs(cfg.MaxAttempts, cfg.RecoverAfter); rerr != nil {
+			cfg.Logger.Warn("[%s] boot requeue of exhausted jobs: %v", cfg.NodeID, rerr)
+		} else if n > 0 {
+			cfg.Logger.Info("[%s] re-opened %d failed job(s) that exhausted their retries", cfg.NodeID, n)
+		}
 	}
 
 	go heartbeatLoop(ctx, client, &cfg)
-	go maintenanceLoop(ctx, client, &cfg)
+	if cfg.MaintenanceLeader {
+		go maintenanceLoop(ctx, client, &cfg)
+	} else {
+		cfg.Logger.Info("[%s] maintenance loop disabled (non-leader shard)", cfg.NodeID)
+	}
 
 	LogStartupBanner(&cfg)
 	cfg.Logger.Info("[%s] processing node online — %d worker(s), poll %s, job timeout %s",
@@ -242,8 +253,12 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 		// would never drain.
 		var job *database.ProcessingJob
 		if quotaOutage {
-			if names, nErr := client.ReadableMasterFilenames(50); nErr == nil {
-				for _, name := range names {
+			if names, nErr := client.ReadableMasterFilenames(50); nErr == nil && len(names) > 0 {
+				// Offset start position across workers/nodes so sibling shards
+				// do not all race on row 0 in lockstep.
+				start := (idx*7 + int(time.Now().UnixNano()&0xff)) % len(names)
+				for i := 0; i < len(names); i++ {
+					name := names[(start+i)%len(names)]
 					cand, cErr := client.ClaimProcessingJobByName(cfg.NodeID, name)
 					if cErr != nil {
 						cfg.Logger.Warn("[%s/w%d] claim readable %s: %v", cfg.NodeID, idx, name, cErr)
@@ -291,7 +306,7 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 			// while its reads were still blocked.
 			republishUploadgQuotaState(quotaUntil)
 			if masters, mErr := client.GetMasterJournalLinks(job.Filename); mErr == nil && len(masters) > 0 && mastersAllOnUploadg(masters) {
-				if rErr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rErr != nil {
+				if rErr := client.ReleaseProcessingJob(job.ID, cfg.NodeID, job.Attempts-1); rErr != nil {
 					cfg.Logger.Warn("[%s/w%d] release uploadg-blocked %s: %v", cfg.NodeID, idx, job.Filename, rErr)
 				}
 				// Park briefly: the newest row is still the blocked one, so a
@@ -326,7 +341,7 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 				// Session is ending — release the claim WITHOUT counting the
 				// attempt as failed; the next session picks it up immediately.
 				cfg.Logger.Info("[%s/w%d] session ending mid-job for %s — releasing to the queue", cfg.NodeID, idx, job.Filename)
-				if rerr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rerr != nil {
+				if rerr := client.ReleaseProcessingJob(job.ID, cfg.NodeID, job.Attempts-1); rerr != nil {
 					cfg.Logger.Warn("[%s/w%d] release job %s: %v", cfg.NodeID, idx, job.Filename, rerr)
 				}
 				return
@@ -347,7 +362,7 @@ func workerLoop(ctx context.Context, client *database.Client, cfg *Config, idx i
 				} else {
 					uploadgQuotaStatePublished.Store(true)
 				}
-				if rerr := client.ReleaseProcessingJob(job.ID, job.Attempts-1); rerr != nil {
+				if rerr := client.ReleaseProcessingJob(job.ID, cfg.NodeID, job.Attempts-1); rerr != nil {
 					cfg.Logger.Warn("[%s/w%d] release job %s: %v", cfg.NodeID, idx, job.Filename, rerr)
 				}
 				continue

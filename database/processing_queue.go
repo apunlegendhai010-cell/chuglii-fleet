@@ -134,12 +134,17 @@ func (c *Client) ClaimNextProcessingJob(nodeID string, maxAttempts int, retryBac
 	return nil, nil
 }
 
-// RequeueProcessingJobs moves every row stuck in status='processing' back to
-// 'pending'. Safe at processor-session boot: the processor workflow's
-// concurrency group guarantees only ONE processing session runs at a time, so
-// any processing row present at boot belongs to a dead session.
-func (c *Client) RequeueProcessingJobs() error {
-	return c.patch("/processing_queue?status=eq.processing", map[string]interface{}{
+// RequeueProcessingJobs moves rows stuck in status='processing' belonging to
+// THIS nodeID back to 'pending'. Safe for multi-node / matrix deployments:
+// scoping to claimed_by prevents a restarting shard from stealing active jobs
+// from sibling nodes. If nodeID is empty, it does nothing and relies on the
+// stale-claim expiry inside ClaimNextProcessingJob.
+func (c *Client) RequeueProcessingJobs(nodeID string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil
+	}
+	return c.patch(fmt.Sprintf("/processing_queue?status=eq.processing&claimed_by=eq.%s", url.QueryEscape(nodeID)), map[string]interface{}{
 		"status":     "pending",
 		"claimed_by": "",
 		"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
@@ -147,10 +152,15 @@ func (c *Client) RequeueProcessingJobs() error {
 }
 
 // ReleaseProcessingJob returns a claimed job to the queue without counting the
-// attempt as a failure (used when the session ends mid-job). prevAttempts is
-// the attempt count BEFORE this claim, so the counter is restored.
-func (c *Client) ReleaseProcessingJob(id string, prevAttempts int) error {
-	return c.patch(fmt.Sprintf("/processing_queue?id=eq.%s", url.QueryEscape(id)),
+// attempt as a failure (used when the session ends mid-job or a quota outage
+// hits). Guarded on status='processing' and claimed_by=nodeID so a late release
+// can never overwrite another node's claim.
+func (c *Client) ReleaseProcessingJob(id, nodeID string, prevAttempts int) error {
+	q := fmt.Sprintf("/processing_queue?id=eq.%s&status=eq.processing", url.QueryEscape(id))
+	if nodeID = strings.TrimSpace(nodeID); nodeID != "" {
+		q += "&claimed_by=eq." + url.QueryEscape(nodeID)
+	}
+	return c.patch(q,
 		map[string]interface{}{
 			"status":     "pending",
 			"claimed_by": "",
@@ -201,14 +211,27 @@ func (c *Client) RequeueExhaustedProcessingJobs(maxAttempts int, olderThan time.
 		if t, err := time.Parse(time.RFC3339, j.UpdatedAt); err == nil && t.After(cutoff) {
 			continue
 		}
-		if err := c.patch(fmt.Sprintf("/processing_queue?id=eq.%s", url.QueryEscape(j.ID)),
+		// Guard against multi-node races: only transition rows still in
+		// status='failed' with attempts>=maxAttempts so a sibling node that
+		// already re-opened and claimed the job is never reset.
+		q := fmt.Sprintf("/processing_queue?id=eq.%s&status=eq.failed&attempts=gte.%d", url.QueryEscape(j.ID), maxAttempts)
+		resp, err := c.requestPrefer("PATCH", q,
 			map[string]interface{}{
 				"status":     "pending",
 				"attempts":   0,
 				"error":      "",
 				"claimed_by": "",
 				"updated_at": time.Now().UTC().Format(time.RFC3339Nano),
-			}); err != nil {
+			},
+			"return=representation")
+		if err != nil {
+			continue
+		}
+		var updated []ProcessingJob
+		decErr := json.NewDecoder(resp.Body).Decode(&updated)
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode >= 400 || decErr != nil || len(updated) == 0 {
 			continue
 		}
 		requeued++
