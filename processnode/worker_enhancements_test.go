@@ -171,6 +171,22 @@ func TestMewPocketCleanupPlan(t *testing.T) {
 	)); name != "" {
 		t.Fatalf("a failed MewPocket row must not trigger a delete, got %q", name)
 	}
+
+	// Non-video assets (thumbnails, sprites, animated WEBP previews) must never
+	// be selected for deletion even if they somehow appear in the journal.
+	for _, asset := range []string{
+		"https://mew-pocket.de5.net/files/thumb.jpg",
+		"https://mew-pocket.de5.net/files/sprite.png",
+		"https://mew-pocket.de5.net/files/preview.webp",
+	} {
+		entries := []database.UploadJournal{
+			{Host: "Uploadg", Status: "success", Link: "https://uploadg.com/drive/s/abc"},
+			{Host: "MewPocket", Status: "success", Link: asset},
+		}
+		if name, _ = mewPocketCleanupPlan(entries); name != "" {
+			t.Fatalf("non-video asset %q must never be deleted, got %q", asset, name)
+		}
+	}
 }
 
 // TestPromotionKeepsMasterOnFailure pins the rule that matters: if the master

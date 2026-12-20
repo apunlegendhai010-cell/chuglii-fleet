@@ -824,14 +824,25 @@ func snippetText(b []byte) string {
 // MewPocket link — the key the delete/album endpoints expect.
 func MewPocketNameFromURL(link string) string { return mewPocketNameFromURL(link) }
 
-// DeleteMasterFile removes one archived master by its link. Used by the
+// IsMewPocketVideoFile reports whether name carries a video extension eligible
+// for master-transfer cleanup. Images (thumbnails, sprites, animated WEBP
+// previews) must never be deleted by the video cleanup path.
+func IsMewPocketVideoFile(name string) bool {
+	return mewPocketAlbumKind(name) == "video"
+}
+
+// DeleteMasterFile removes one archived video master by its link. Used by the
 // processing node once the playback fan-out has landed: the MewPocket copy is a
 // transfer buffer, not the permanent archive, so it is dropped as soon as the
-// recording is safe on the playback hosts.
+// recording is safe on the playback hosts. Refuses non-video files so
+// thumbnails, sprites, and previews on MewPocket can never be deleted here.
 func DeleteMasterFile(link string) error {
 	name := mewPocketNameFromURL(link)
 	if name == "" {
 		return fmt.Errorf("mewpocket: no file name in %q", link)
+	}
+	if !IsMewPocketVideoFile(name) {
+		return fmt.Errorf("mewpocket: refusing to delete non-video file %q (thumbnails/sprites/previews are protected)", name)
 	}
 	u := NewMewPocketUploader()
 	if !u.Configured() {

@@ -551,3 +551,24 @@ func TestMewPocketAlbumKindAndRotation(t *testing.T) {
 		t.Fatal("rotation trigger drifted from the hub message")
 	}
 }
+
+func TestDeleteMasterFileRefusesNonVideoAssets(t *testing.T) {
+	// Even when configured, thumbnails, sprites, animated previews, and
+	// unknown extensions must be rejected before any HTTP delete request fires.
+	t.Setenv("MEWPOCKET_BASE_URL", "https://127.0.0.1:1")
+	t.Setenv("MEWPOCKET_USERHASH", "uh")
+	for _, protected := range []string{
+		"https://mew-pocket.de5.net/files/thumb.jpg",
+		"https://mew-pocket.de5.net/files/sprite.jpeg",
+		"https://mew-pocket.de5.net/files/card.png",
+		"https://mew-pocket.de5.net/files/preview.webp",
+		"https://mew-pocket.de5.net/files/anim.gif",
+		"https://mew-pocket.de5.net/files/poster.avif",
+		"https://mew-pocket.de5.net/files/mystery.bin",
+	} {
+		err := DeleteMasterFile(protected)
+		if err == nil || !strings.Contains(err.Error(), "refusing to delete non-video file") {
+			t.Fatalf("DeleteMasterFile(%q) = %v, want non-video refusal", protected, err)
+		}
+	}
+}

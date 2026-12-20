@@ -1159,7 +1159,12 @@ func mewPocketCleanupPlan(entries []database.UploadJournal) (name string, soleMa
 	if mpLink == "" {
 		return "", false
 	}
-	return uploader.MewPocketNameFromURL(mpLink), !otherMaster
+	name = uploader.MewPocketNameFromURL(mpLink)
+	// Hard guard: never reclaim thumbnails, sprites, or previews from MewPocket.
+	if !uploader.IsMewPocketVideoFile(name) {
+		return "", false
+	}
+	return name, !otherMaster
 }
 
 // cleanupMewPocketMaster frees the finished recording's MewPocket copy.
