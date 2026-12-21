@@ -163,3 +163,6 @@ infra/supabase/.env.*
 scraper/.cache/
 cf_session.json
 scraper/.runlogs/
+
+# service-role key for local repair tooling (chuglii-supabase remote.env successor)
+remote.env

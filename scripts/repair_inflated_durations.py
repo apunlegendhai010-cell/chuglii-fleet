@@ -29,8 +29,8 @@ Usage:
     python repair_inflated_durations.py [--apply] [--limit N]
         [--min-duration S] [--window S] [--fleet-fallback]
 
-Env: SUPABASE_URL + SUPABASE_API_KEY (service role) from .env / environment,
-curl transport (the zone challenges non-curl user agents).
+Env: SUPABASE_URL + SUPABASE_API_KEY (service role) from .env / remote.env /
+environment, curl transport (the zone challenges non-curl user agents).
 """
 
 from __future__ import annotations
@@ -56,6 +56,22 @@ def load_env(path: str = ".env") -> dict:
                 env[key.strip()] = val.strip().strip('"').strip("'")
     except FileNotFoundError:
         pass
+    # remote.env (gitignored) carries the real service-role key; .env only has
+    # the anon key, which RLS silently no-ops on writes.
+    for alt in ("remote.env", "../chuglii-supabase/remote.env"):
+        try:
+            with open(alt, "r", encoding="utf-8") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, _, v = line.partition("=")
+                    if k.strip() == "REMOTE_URL" and "supabase" in v:
+                        env.setdefault("SUPABASE_URL", v.strip().strip('"').strip("'"))
+                    if k.strip() == "REMOTE_SERVICE_KEY":
+                        env.setdefault("SUPABASE_API_KEY", v.strip().strip('"').strip("'"))
+        except FileNotFoundError:
+            pass
     for key in ("SUPABASE_URL", "SUPABASE_API_KEY"):
         if os.environ.get(key):
             env[key] = os.environ[key]
