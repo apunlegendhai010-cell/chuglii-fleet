@@ -189,12 +189,9 @@ func (p *Pipeline) stageQueueForProcessing(ch *Channel) error {
 	dur := p.Duration
 	if dur <= 0 {
 		dur, _ = VideoDurationSeconds(p.FilePath)
-		if wall, ok := fileWallClockSeconds(p.FilePath); ok {
-			if clamped, wasClamped := clampTimestampInflation(dur, wall, ok); wasClamped {
-				ch.Warn("pipeline: %s container duration %.0fs exceeds wall-clock window %.0fs — source timestamps inflated; persisting wall-clock duration", filename, dur, wall)
-				dur = clamped
-			}
-		}
+		// No wall-clock reference here: p.Duration was already clamped at
+		// enqueue when the recorder knew the wall span; this fallback only
+		// fires for recovery paths that carry no wall data.
 	}
 
 	// Metadata row (SaveRecordingBasics is an upsert keyed on filename; the

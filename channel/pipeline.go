@@ -115,6 +115,15 @@ type Pipeline struct {
 	// Not persisted (PipelineState has no column); resumed pipelines re-probe.
 	Duration float64 `json:"-"`
 
+	// RecordedWallSeconds is the wall-clock span the recorder accumulated for
+	// this file while segments were flowing (ch.Duration at close). Only set
+	// for files straight from the recorder — merges, compressions and
+	// recovery paths pass 0, because their file timestamps do NOT bound the
+	// media span and clamping against them would corrupt honest durations.
+	// Used by the timestamp-inflation guard: a live capture cannot contain
+	// more media time than it spent recording.
+	RecordedWallSeconds float64 `json:"-"`
+
 	CurrentStage Stage  `json:"current_stage"`
 	Failed       bool   `json:"failed"`
 	LastError    string `json:"last_error"`
@@ -1433,7 +1442,7 @@ func (pq *PipelineQueue) containsHash(fileHash string) bool {
 
 // EnqueueFile creates a pipeline for a finalized video file and adds it to the queue.
 func (pq *PipelineQueue) EnqueueFile(filePath string) {
-	pq.enqueueFile(filePath, false, "")
+	pq.enqueueFile(filePath, false, "", 0)
 }
 
 // EnqueueFileClaimed enqueues a file whose in-flight marker has ALREADY been
@@ -1445,11 +1454,11 @@ func (pq *PipelineQueue) EnqueueFile(filePath string) {
 // (containsHash) still drops genuine duplicates.
 // endReason is why the recording stopped; it is persisted with the recording
 // metadata in Supabase.
-func (pq *PipelineQueue) EnqueueFileClaimed(filePath, endReason string) {
-	pq.enqueueFile(filePath, true, endReason)
+func (pq *PipelineQueue) EnqueueFileClaimed(filePath, endReason string, wallSeconds float64) {
+	pq.enqueueFile(filePath, true, endReason, wallSeconds)
 }
 
-func (pq *PipelineQueue) enqueueFile(filePath string, alreadyClaimed bool, endReason string) {
+func (pq *PipelineQueue) enqueueFile(filePath string, alreadyClaimed bool, endReason string, wallSeconds float64) {
 	base := filepath.Base(filePath)
 	if !videoExt(base) || isSidecar(base) {
 		return
@@ -1574,15 +1583,17 @@ func (pq *PipelineQueue) enqueueFile(filePath string, alreadyClaimed bool, endRe
 	}
 	dur, _ := VideoDurationSeconds(filePath)
 	// Timestamp-inflation guard: ffprobe reads the container's PTS-derived
-	// duration, which some source streams inflate ~2x. The file's own
-	// creation→last-write window is the independent wall-clock reference.
-	if wall, ok := fileWallClockSeconds(filePath); ok {
-		if clamped, clampedFlag := clampTimestampInflation(dur, wall, ok); clampedFlag {
-			pq.ch.Warn("pipeline: %s container duration %.0fs exceeds wall-clock window %.0fs — source timestamps inflated; persisting wall-clock duration", base, dur, wall)
-			dur = clamped
-		}
+	// duration, which some source streams inflate ~2x. The recorder's own
+	// wall accumulator (ch.Duration at close, threaded through as
+	// wallSeconds) is the independent reference — and it is ONLY meaningful
+	// for files straight from the recorder (merges/compressions pass 0, since
+	// their timestamps do not bound the media span).
+	if clamped, wasClamped := clampTimestampInflation(dur, wallSeconds, wallSeconds > 0); wasClamped {
+		pq.ch.Warn("pipeline: %s container duration %.0fs exceeds recorded wall-clock %.0fs — source timestamps inflated; persisting wall-clock duration", base, dur, wallSeconds)
+		dur = clamped
 	}
 	p.Duration = dur // reuse in stageSaveMetadata — skip the second ffprobe
+	p.RecordedWallSeconds = wallSeconds
 	func() {
 		defer func() {
 			if r := recover(); r != nil {

@@ -31,6 +31,11 @@ type sessionMergeEntry struct {
 	path              string
 	endedContinuation bool
 	updatedAt         time.Time
+	// wallSeconds is the summed wall-clock recording span of every fragment
+	// merged into this entry's file (the recorder's ch.Duration accumulator
+	// per fragment). It is the media-span reference for the merged result:
+	// the merged container's own timestamps may be inflated like its inputs'.
+	wallSeconds float64
 }
 
 var (
@@ -72,7 +77,7 @@ func isMaxDurationReason(r string) bool {
 // upload it individually); false when the file should proceed through the
 // normal upload path (either it is a lone recording, or a merge failure forced
 // a safe fallback to individual upload).
-func (ch *Channel) trySessionMerge(finalPath, endReason string) bool {
+func (ch *Channel) trySessionMerge(finalPath, endReason string, wallSeconds float64) bool {
 	if server.Config == nil || (server.Config.FinalizeMode != "remux" && server.Config.FinalizeMode != "transcode") {
 		return false
 	}
@@ -100,7 +105,7 @@ func (ch *Channel) trySessionMerge(finalPath, endReason string) bool {
 			ch.flushSessionEntry(prev)
 		}
 		sessionMergeMu.Lock()
-		sessionMergeByUser[user] = &sessionMergeEntry{path: finalPath, endedContinuation: false, updatedAt: time.Now()}
+		sessionMergeByUser[user] = &sessionMergeEntry{path: finalPath, endedContinuation: false, updatedAt: time.Now(), wallSeconds: wallSeconds}
 		sessionMergeMu.Unlock()
 		MarkUploadInFlight(finalPath)
 		return true
@@ -109,11 +114,12 @@ func (ch *Channel) trySessionMerge(finalPath, endReason string) bool {
 		// Continuation of the same live session.
 		if prev == nil {
 			sessionMergeMu.Lock()
-			sessionMergeByUser[user] = &sessionMergeEntry{path: finalPath, endedContinuation: true, updatedAt: time.Now()}
+			sessionMergeByUser[user] = &sessionMergeEntry{path: finalPath, endedContinuation: true, updatedAt: time.Now(), wallSeconds: wallSeconds}
 			sessionMergeMu.Unlock()
 			MarkUploadInFlight(finalPath)
 			return true
 		}
+		mergedWall := prev.wallSeconds + wallSeconds
 		merged, err := mergeTwoFiles(prev.path, finalPath)
 		if err != nil {
 			// Merge failed: keep both files and let the normal path upload them
@@ -130,7 +136,7 @@ func (ch *Channel) trySessionMerge(finalPath, endReason string) bool {
 		}
 		MarkUploadInFlight(merged)
 		sessionMergeMu.Lock()
-		sessionMergeByUser[user] = &sessionMergeEntry{path: merged, endedContinuation: true, updatedAt: time.Now()}
+		sessionMergeByUser[user] = &sessionMergeEntry{path: merged, endedContinuation: true, updatedAt: time.Now(), wallSeconds: mergedWall}
 		sessionMergeMu.Unlock()
 		return true
 
@@ -147,6 +153,7 @@ func (ch *Channel) trySessionMerge(finalPath, endReason string) bool {
 			ch.flushSessionEntry(prev)
 			return false
 		}
+		mergedWall := prev.wallSeconds + wallSeconds
 		merged, err := mergeTwoFiles(prev.path, finalPath)
 		if err != nil {
 			// Same leak guard as the continuation branch: release the parked
@@ -163,7 +170,7 @@ func (ch *Channel) trySessionMerge(finalPath, endReason string) bool {
 		sessionMergeMu.Unlock()
 		MarkUploadDone(prev.path)
 		// Upload the finished, merged session recording.
-		ch.MoveToOutputDir(merged, endReason)
+		ch.MoveToOutputDir(merged, endReason, mergedWall)
 		return true
 	}
 }
@@ -177,7 +184,7 @@ func (ch *Channel) flushSessionEntry(e *sessionMergeEntry) {
 	if _, err := os.Stat(e.path); err != nil {
 		return
 	}
-	ch.MoveToOutputDir(e.path, "max duration or filesize reached")
+	ch.MoveToOutputDir(e.path, "max duration or filesize reached", e.wallSeconds)
 }
 
 // FlushHeldSessionMerge releases the file this channel parked in the

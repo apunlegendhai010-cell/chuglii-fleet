@@ -96,7 +96,15 @@ jobs:
   # Queue the next fleet session exactly ONCE after every service finishes.
   schedule-next:
     needs: [recorders, processors, supabase, scraper]
+    # Chain the next session only when at least one service actually ran. If
+    # every leg was skipped (e.g. a typo'd or over-restrictive `services`
+    # value matched nothing), chaining would perpetuate empty sessions
+    # forever — stop the chain instead and let node-watchman re-dispatch.
     if: always()
+      && !(needs.recorders.result == 'skipped'
+        && needs.processors.result == 'skipped'
+        && needs.supabase.result == 'skipped'
+        && needs.scraper.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       actions: write

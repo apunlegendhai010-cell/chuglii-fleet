@@ -156,7 +156,7 @@ func TestSessionMergeFailureReleasesBothFiles(t *testing.T) {
 	sessionMergeByUser["bob"] = &sessionMergeEntry{path: prev, endedContinuation: true, updatedAt: time.Now()}
 	sessionMergeMu.Unlock()
 
-	consumed := ch.trySessionMerge(final, "stream session expired (no new segments)")
+	consumed := ch.trySessionMerge(final, "stream session expired (no new segments)", 0)
 	if consumed {
 		t.Fatal("trySessionMerge consumed the file despite merge failure")
 	}

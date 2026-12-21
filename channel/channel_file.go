@@ -176,7 +176,7 @@ func (ch *Channel) processPendingFile(pf pendingFile) {
 	// Join consecutive same-session recording cycles into one continuous video
 	// (the HLS token refresh would otherwise split every ~20 minutes).  When
 	// the file is consumed into a merge it is NOT uploaded individually here.
-	if ch.trySessionMerge(finalPath, pf.endReason) {
+	if ch.trySessionMerge(finalPath, pf.endReason, pf.wallSeconds) {
 		return
 	}
 
@@ -198,7 +198,7 @@ func (ch *Channel) processPendingFile(pf pendingFile) {
 	} else if ch.handleMinDurationAndMerge(finalPath, pf.endReason) {
 		return
 	} else {
-		ch.MoveToOutputDir(finalPath, pf.endReason)
+		ch.MoveToOutputDir(finalPath, pf.endReason, pf.wallSeconds)
 	}
 
 	// Refresh the disk-usage counter after finalization changes file sizes.
@@ -233,6 +233,11 @@ func (ch *Channel) cleanupLocked() error {
 	if endReason == "" {
 		endReason = "unknown"
 	}
+	// Wall-clock span this file was recorded over: ch.Duration accumulates
+	// segment-wall deltas only while data flows (pauses excluded), and the
+	// defer below resets it for the next file. Captured here so the pipeline
+	// can detect container-timestamp inflation for this exact fragment.
+	wallSeconds := ch.Duration
 
 	defer func() {
 		ch.Filesize = 0
@@ -263,8 +268,9 @@ func (ch *Channel) cleanupLocked() error {
 	} else if fileInfo != nil {
 		ch.cleanupMu.Lock()
 		ch.pendingFiles = append(ch.pendingFiles, pendingFile{
-			videoPath: filename,
-			endReason: endReason,
+			videoPath:   filename,
+			endReason:   endReason,
+			wallSeconds: wallSeconds,
 		})
 		ch.cleanupMu.Unlock()
 		ch.Info("cleanup: queued %s for post-processing (ended: %s, duration: %s, size: %s)",
@@ -703,7 +709,7 @@ func qualityArgsForEncoder(encoder string, quality int) []string {
 // Errors are non-fatal: the recording is already safely written at srcPath.
 // endReason (why the recording stopped) is forwarded to the pipeline so it is
 // persisted to the recordings row in Supabase.
-func (ch *Channel) MoveToOutputDir(srcPath, endReason string) string {
+func (ch *Channel) MoveToOutputDir(srcPath, endReason string, wallSeconds float64) string {
 	// Central min-duration gate: never upload a sub-threshold recording.
 	// Same-session merge cycles are combined upstream; if the final (merged)
 	// result is still below the threshold it is a genuinely short stream and is
@@ -721,7 +727,7 @@ func (ch *Channel) MoveToOutputDir(srcPath, endReason string) string {
 	// drop the enqueue as a "duplicate" — leaving the freshly moved recording
 	// permanently stuck, never uploaded until the next restart.
 	enqueue := func(filePath string) {
-		ch.PipelineQueue.EnqueueFileClaimed(filePath, endReason)
+		ch.PipelineQueue.EnqueueFileClaimed(filePath, endReason, wallSeconds)
 	}
 
 	if server.Config == nil || server.Config.OutputDir == "" {
@@ -2469,7 +2475,7 @@ func (ch *Channel) handleMinDurationAndMerge(videoPath, endReason string) bool {
 			ch.CompressFile(mergedPath, endReason)
 		} else {
 			ch.Info("min-duration: merged -> %s (%.1fs), proceeding with upload", filepath.Base(mergedPath), mergedDur)
-			ch.MoveToOutputDir(mergedPath, endReason)
+			ch.MoveToOutputDir(mergedPath, endReason, 0)
 		}
 		return true
 	}
@@ -2556,7 +2562,7 @@ func (ch *Channel) handleMinDurationAndMerge(videoPath, endReason string) bool {
 			if ch.Config.Compress {
 				ch.CompressFile(mergedPath, endReason)
 			} else {
-				ch.MoveToOutputDir(mergedPath, endReason)
+				ch.MoveToOutputDir(mergedPath, endReason, 0)
 			}
 		} else {
 			// Keep pending under the stable name so the next merge dedupes it.

@@ -25,6 +25,11 @@ type pendingFile struct {
 	// endReason is why the recording stopped (captured from closeReason before
 	// cleanupLocked consumes it); persisted to the recordings row in Supabase.
 	endReason string
+	// wallSeconds is the wall-clock span the recorder accumulated for this
+	// file while segments flowed (ch.Duration captured at close, before the
+	// reset for the next file). The independent reference for the
+	// timestamp-inflation duration clamp; 0 for paths that cannot know it.
+	wallSeconds float64
 }
 
 // Channel represents a channel instance.

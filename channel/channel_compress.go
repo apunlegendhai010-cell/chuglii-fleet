@@ -124,7 +124,7 @@ func (ch *Channel) CompressFile(srcPath, endReason string) {
 
 		if err := config.AcquireFFmpegHeavyFor(config.FFmpegHeavyAcquireTimeout); err != nil {
 			ch.Error("compress: could not acquire ffmpeg slot for %s: %v", srcFilename, err)
-			ch.MoveToOutputDir(srcPath, endReason)
+			ch.MoveToOutputDir(srcPath, endReason, 0)
 			return
 		}
 		defer config.ReleaseFFmpegHeavy()
@@ -142,7 +142,7 @@ func (ch *Channel) CompressFile(srcPath, endReason string) {
 				ch.Error("compress: ffmpeg: %s", outStr)
 			}
 			ch.Info("compress: compression failed — moving uncompressed %s into pipeline instead of abandoning it", srcFilename)
-			ch.MoveToOutputDir(srcPath, endReason)
+			ch.MoveToOutputDir(srcPath, endReason, 0)
 			return
 		}
 
@@ -167,6 +167,6 @@ func (ch *Channel) CompressFile(srcPath, endReason string) {
 
 		ch.Info("compress: done %s -> %s (%s, %.1f%%)", srcFilename, mkvFilename, internal.FormatFilesize(int(mkvSize)), ratio)
 
-		ch.MoveToOutputDir(mkvPath, endReason)
+		ch.MoveToOutputDir(mkvPath, endReason, 0)
 	}()
 }
