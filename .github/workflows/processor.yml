@@ -22,14 +22,25 @@ on:
         required: false
         type: string
         default: ''
+      # Node COUNT: generate node-6a, node-6b, ... instead of listing ids
+      # (wraps to node-7a... after 26). Precedence: `nodes` JSON > `count` >
+      # repo var PROCESSOR_NODES > 5-node fallback.
+      count:
+        required: false
+        type: string
+        default: ''
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 jobs:
   # Resolve matrix shards once so single-node mode (default) and multi-node
   # matrix mode share the exact same safe workflow. Set repo variable
-  # PROCESSOR_NODES='["node-6a","node-6b"]' (or pass input `nodes`) to scale.
+  # PROCESSOR_NODES='["node-6a","node-6b"]' (or pass input `nodes`, or `count`
+  # to generate node-6a..N) to scale.
   # prepare job outputs `shards` count so processor scales per-node master host caps.
+  # Scaling note: max-parallel must cover the whole matrix or wave-2 jobs would
+  # start after the first batch finishes; max_parallel = max(8, node count),
+  # capped at 20 (GitHub's concurrent hosted-runner limit for this plan).
   prepare:
     runs-on: ubuntu-latest
     outputs:
@@ -37,21 +48,34 @@ jobs:
       leader: ${{ steps.cfg.outputs.leader }}
       workers: ${{ steps.cfg.outputs.workers }}
       shards: ${{ steps.cfg.outputs.shards }}
+      max_parallel: ${{ steps.cfg.outputs.max_parallel }}
     steps:
       - id: cfg
         shell: pwsh
         env:
           INPUT_NODES: ${{ inputs.nodes }}
+          INPUT_COUNT: ${{ inputs.count }}
           VAR_NODES: ${{ vars.PROCESSOR_NODES }}
           VAR_RECORDERS: ${{ vars.RECORDER_NODES }}
           FALLBACK_NODES: '["node-6a","node-6b","node-6c","node-6d","node-6e"]'
         run: |
-          $raw = $env:INPUT_NODES
-          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = $env:VAR_NODES }
-          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = $env:FALLBACK_NODES }
-          $parsed = $raw | ConvertFrom-Json
-          if ($parsed -is [System.Array]) { $arr = @($parsed | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' }) }
-          else { $arr = @("$parsed".Trim()) }
+          function Parse-NodeList([string]$json) {
+            if ([string]::IsNullOrWhiteSpace($json)) { return @() }
+            $parsed = $json | ConvertFrom-Json
+            if ($parsed -is [System.Array]) { return @($parsed | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' }) }
+            return @("$parsed".Trim())
+          }
+          $arr = @(Parse-NodeList $env:INPUT_NODES)
+          if ($arr.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($env:INPUT_COUNT)) {
+            $n = 0
+            if (-not [int]::TryParse($env:INPUT_COUNT, [ref]$n) -or $n -lt 1 -or $n -gt 20) { throw "processor count must be an integer 1..20 (got '$($env:INPUT_COUNT)')" }
+            # Keep the existing node-6a..node-6e naming family: node-6a..node-6z,
+            # then node-7a... (0-indexed: floor(i/26)+6, letter i%26).
+            $arr = @(for ($i = 0; $i -lt $n; $i++) { "node-$([math]::Floor($i / 26) + 6)$([char](97 + ($i % 26)))" })
+            Write-Host "Generated $n processor node ids from count"
+          }
+          if ($arr.Count -eq 0) { $arr = @(Parse-NodeList $env:VAR_NODES) }
+          if ($arr.Count -eq 0) { $arr = @(Parse-NodeList $env:FALLBACK_NODES) }
           $arr = @($arr | Select-Object -Unique)
           if ($arr.Count -eq 0) { throw "PROCESSOR_NODES resolved to an empty list" }
           foreach ($n in $arr) {
@@ -69,11 +93,14 @@ jobs:
           $leader = $arr[0]
           $shards = "$($arr.Count)"
           $workers = if ($arr.Count -gt 1) { '2' } else { '5' }
+          $maxParallel = [math]::Max(8, $arr.Count)
+          if ($maxParallel -gt 20) { $maxParallel = 20 }
           "nodes=$json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "leader=$leader" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "workers=$workers" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "shards=$shards" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Matrix nodes=$json leader=$leader workers=$workers shards=$shards"
+          "max_parallel=$maxParallel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Matrix nodes=$json leader=$leader workers=$workers shards=$shards max_parallel=$maxParallel"
 
   processor:
     needs: prepare
@@ -81,7 +108,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: ${{ fromJson(needs.prepare.outputs.max_parallel) }}
       matrix:
         node: ${{ fromJson(needs.prepare.outputs.nodes) }}
     permissions:

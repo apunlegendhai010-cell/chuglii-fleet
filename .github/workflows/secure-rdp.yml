@@ -12,6 +12,12 @@ on:
         required: false
         type: string
         default: ''
+      # Node COUNT: generate node-1..node-N instead of listing ids. Precedence:
+      # `nodes` JSON > `count` > repo var RECORDER_NODES > 5-node fallback.
+      count:
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: write
@@ -53,29 +59,47 @@ env:
 jobs:
   # Resolve the recorder matrix once. ONE repo runs the whole recording fleet:
   # repo variable RECORDER_NODES = ["node-1","node-2","node-3","node-4","node-5"]
-  # (or pass `nodes` to dispatch only some). Every matrix job is one recorder
-  # with its own NODE_ID, its own runner and its own session clock (the stagger
-  # is derived from NODE_ID inside the app).
+  # (or pass `nodes` to dispatch only some, or `count` to generate node-1..N).
+  # Every matrix job is one recorder with its own NODE_ID, its own runner and
+  # its own session clock (the stagger is derived from NODE_ID inside the app).
+  #
+  # Scaling note: matrix jobs are 6h sessions, so max-parallel MUST cover the
+  # whole matrix — a wave-2 job would otherwise start hours late and blow the
+  # session design. max_parallel = max(8, node count), capped at 20 (GitHub's
+  # concurrent hosted-runner limit for this plan).
   prepare:
     runs-on: ubuntu-latest
     outputs:
       nodes: ${{ steps.cfg.outputs.nodes }}
       leader: ${{ steps.cfg.outputs.leader }}
+      max_parallel: ${{ steps.cfg.outputs.max_parallel }}
     steps:
       - id: cfg
         shell: pwsh
         env:
           INPUT_NODES: ${{ inputs.nodes }}
+          INPUT_COUNT: ${{ inputs.count }}
           VAR_NODES: ${{ vars.RECORDER_NODES }}
           VAR_PROCESSORS: ${{ vars.PROCESSOR_NODES }}
           FALLBACK_NODES: '["node-1","node-2","node-3","node-4","node-5"]'
         run: |
-          $raw = $env:INPUT_NODES
-          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = $env:VAR_NODES }
-          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = $env:FALLBACK_NODES }
-          $parsed = $raw | ConvertFrom-Json
-          if ($parsed -is [System.Array]) { $arr = @($parsed | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' }) }
-          else { $arr = @("$parsed".Trim()) }
+          function Parse-NodeList([string]$json) {
+            if ([string]::IsNullOrWhiteSpace($json)) { return @() }
+            $parsed = $json | ConvertFrom-Json
+            if ($parsed -is [System.Array]) { return @($parsed | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' }) }
+            return @("$parsed".Trim())
+          }
+          $arr = @(Parse-NodeList $env:INPUT_NODES)
+          if ($arr.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($env:INPUT_COUNT)) {
+            $n = 0
+            if (-not [int]::TryParse($env:INPUT_COUNT, [ref]$n) -or $n -lt 1 -or $n -gt 20) { throw "recorder count must be an integer 1..20 (got '$($env:INPUT_COUNT)')" }
+            # Node ids are just labels on ephemeral hosted runners, so generated
+            # ids are as valid as the hand-written 5 in the fallback list.
+            $arr = @(for ($i = 1; $i -le $n; $i++) { "node-$i" })
+            Write-Host "Generated $n recorder node ids from count"
+          }
+          if ($arr.Count -eq 0) { $arr = @(Parse-NodeList $env:VAR_NODES) }
+          if ($arr.Count -eq 0) { $arr = @(Parse-NodeList $env:FALLBACK_NODES) }
           $arr = @($arr | Select-Object -Unique)
           if ($arr.Count -eq 0) { throw "RECORDER_NODES resolved to an empty list" }
           foreach ($n in $arr) {
@@ -90,16 +114,19 @@ jobs:
           }
           $json = ($arr | ConvertTo-Json -Compress)
           if ($arr.Count -eq 1 -and -not $json.StartsWith('[')) { $json = "[$json]" }
+          $maxParallel = [math]::Max(8, $arr.Count)
+          if ($maxParallel -gt 20) { $maxParallel = 20 }
           "nodes=$json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "leader=$($arr[0])" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Matrix recorder nodes=$json leader=$($arr[0])"
+          "max_parallel=$maxParallel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Matrix recorder nodes=$json leader=$($arr[0]) max_parallel=$maxParallel"
 
   rdp:
     needs: prepare
     runs-on: windows-latest
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: ${{ fromJson(needs.prepare.outputs.max_parallel) }}
       matrix:
         node: ${{ fromJson(needs.prepare.outputs.nodes) }}
     # Backstop, deliberately UNDER GitHub's 360-minute job cap: when the platform

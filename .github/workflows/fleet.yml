@@ -37,6 +37,16 @@ on:
         required: false
         type: string
         default: 'all'
+      recorder_count:
+        description: 'Number of recorder nodes to generate (1-20). Overrides the node list unless recorder_nodes is set.'
+        required: false
+        type: string
+        default: ''
+      processor_count:
+        description: 'Number of processor nodes to generate (1-20). Overrides the node list unless processor_nodes is set.'
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: chuglii-fleet
@@ -55,6 +65,7 @@ jobs:
     with:
       triggered_by: ${{ inputs.triggered_by || '' }}
       nodes: ${{ inputs.recorder_nodes || '' }}
+      count: ${{ inputs.recorder_count || '' }}
     secrets: inherit
 
   processors:
@@ -63,6 +74,7 @@ jobs:
     with:
       triggered_by: ${{ inputs.triggered_by || '' }}
       nodes: ${{ inputs.processor_nodes || '' }}
+      count: ${{ inputs.processor_count || '' }}
     secrets: inherit
 
   # Dependency rule: any selected service needs the DB, so supabase runs
@@ -97,8 +109,10 @@ jobs:
           # so a one-off "recorders only" run doesn't silently widen back to
           # the full fleet (and vice versa).
           SERVICES="${{ inputs.services || 'all' }}"
+          R_COUNT="${{ inputs.recorder_count || '' }}"
+          P_COUNT="${{ inputs.processor_count || '' }}"
           for attempt in 1 2 3; do
-            if gh workflow run fleet.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}" -f triggered_by=self-chain -f services="$SERVICES"; then
+            if gh workflow run fleet.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}" -f triggered_by=self-chain -f services="$SERVICES" -f recorder_count="$R_COUNT" -f processor_count="$P_COUNT"; then
               echo "Next fleet session queued"
               exit 0
             fi
