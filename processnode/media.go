@@ -263,6 +263,30 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 	logf("processing: video plan: transcode=%v audiofix=%v (%s) [%dx%d %s %.0fkbps]",
 		plan.Transcode, plan.AudioFix, plan.Reason, plan.Width, plan.Height, plan.VideoCodec, float64(plan.Bitrate)/1000)
 
+	// Validation reference: the RAW MASTER's measured duration, not the
+	// declared session duration (rec.Duration). The declared value is the
+	// recorder's plan — when capture stops early or merged segments double-
+	// count, it can diverge wildly (seen 2×: declared 7208s vs 3605s actual).
+	// Validating pipeline output against the declared number fails every
+	// stage (audio-fix → remux → transcode) on an output that faithfully
+	// matches the raw file, burning hours of transcode before dying in the
+	// error path. The raw master is ground truth for "did ffmpeg preserve the
+	// material"; declared-vs-actual divergence is surfaced as a warning so a
+	// truncated capture is still visible, but doesn't poison validation.
+	authDur := probe.formatDuration()
+	if authDur <= 0 {
+		if _, _, _, _, _, vDur, hasVideo := probe.video(); hasVideo {
+			authDur = vDur
+		}
+	}
+	if authDur <= 0 {
+		authDur = expectedDur // no usable probe data — keep old behavior
+	} else if expectedDur > 0 {
+		if d := math.Abs(authDur - expectedDur); d > math.Max(30, 0.10*expectedDur) {
+			warnf("processing: raw master duration %.0fs differs from declared %.0fs (diff %.0fs) — validating output against the raw master", authDur, expectedDur, d)
+		}
+	}
+
 	crf := 18
 	preset := "faster"
 	audioBitrate := "192k"
@@ -288,7 +312,7 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 	// hour-long decode/encode.
 	if plan.AudioFix && !plan.Transcode {
 		if err := runFFmpeg(ctx, buildAudioFixArgs(rawPath, outPath, plan, audioBitrate, loudnorm), warnf); err == nil {
-			if verr := validateMediaOutput(ctx, outPath, expectedDur); verr == nil {
+			if verr := validateMediaOutput(ctx, outPath, authDur); verr == nil {
 				return outPath, nil
 			} else {
 				warnf("processing: audio-fix output failed validation: %v — escalating to transcode", verr)
@@ -303,7 +327,7 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 
 	if !plan.Transcode {
 		if err := runFFmpeg(ctx, buildRemuxArgs(rawPath, outPath), warnf); err == nil {
-			if verr := validateMediaOutput(ctx, outPath, expectedDur); verr == nil {
+			if verr := validateMediaOutput(ctx, outPath, authDur); verr == nil {
 				return outPath, nil
 			} else {
 				warnf("processing: remuxed output failed validation: %v", verr)
@@ -349,7 +373,7 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 			return outPath, fmt.Errorf("transcode failed: %w", err2)
 		}
 	}
-	if err := validateMediaOutput(ctx, outPath, expectedDur); err != nil {
+	if err := validateMediaOutput(ctx, outPath, authDur); err != nil {
 		return outPath, fmt.Errorf("transcoded output invalid: %w", err)
 	}
 	// Quality comes first: a high-quality transcode (CRF 18) may legitimately
