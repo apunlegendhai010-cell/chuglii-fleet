@@ -22,6 +22,7 @@ const (
 // window to avoid processing files while they're still being written.
 type FileWatcher struct {
 	watcher *fsnotify.Watcher
+	dirs    []string // watched roots, for the zero-byte sweep
 
 	// mu protects pending and stopped
 	mu      sync.Mutex
@@ -44,6 +45,7 @@ func New(dirs []string) (*FileWatcher, error) {
 
 	fw := &FileWatcher{
 		watcher: w,
+		dirs:    dirs,
 		pending: make(map[string]*debounceState),
 	}
 
@@ -134,6 +136,9 @@ func isSidecar(name string) bool {
 // When a new video file is detected and settles (no writes for debounceWindow),
 // it generates thumbnails and uploads it, skipping files already in the journal.
 func (fw *FileWatcher) Start(done <-chan struct{}) {
+	// Periodic zero-byte artifact sweep — a silent empty file never triggers
+	// another fsnotify event, so the event loop alone cannot clean it up.
+	fw.StartZeroByteSweep(done)
 	for {
 		select {
 		case <-done:
