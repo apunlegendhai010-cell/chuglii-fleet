@@ -76,7 +76,13 @@ function serviceConfigs(env) {
   const token = env.GITHUB_TOKEN;
   return [
     { owner, repo, token, workflow: "fleet.yml", branch: "main",
-      graceMs: 60 * 1000, maxRunDurationMs: 6.2 * 3600 * 1000, throttleMax: 15, fastPoll: true },
+      graceMs: 60 * 1000, maxRunDurationMs: 6.2 * 3600 * 1000, throttleMax: 15, fastPoll: true,
+      // The fleet self-chains: schedule-next dispatches the NEXT session from
+      // inside the current run, so a queued run while one is live is the
+      // designed zero-gap handoff — the duplicate-queued-run sweeper must
+      // NOT cancel it (it did: every session boundary produced a cancelled
+      // queued run, then a dead-gap re-dispatch ~1-2 min later).
+      keepQueuedHandoff: true },
   ];
 }
 
@@ -285,7 +291,7 @@ a { color:#3b82f6; }
 </head>
 <body>
 <h1>🛡️ node-watchman</h1>
-<p class="subtitle">Monitoring ${repos.length} repos • cron */1 * * * * (fast-poll supabase-actions)</p>
+<p class="subtitle">Monitoring ${repos.length} repos • cron */1 * * * * (fast-poll chained fleet)</p>
 <table>
 <thead><tr><th>Repo</th><th>Status</th><th>Last Run</th><th>Age</th><th>Restarts</th></tr></thead>
 <tbody>${rows}</tbody>
@@ -349,8 +355,10 @@ async function evaluateRepo(config, headers) {
   const inProgressRun = runs.find((r) => r.status === "in_progress");
   const queuedRuns = runs.filter((r) => r.status === "queued" || r.status === "pending");
 
-  // 1. AUTO-SWEEPER: Cancel any duplicate queued runs while an active runner is in progress
-  if (inProgressRun && queuedRuns.length > 0) {
+  // 1. AUTO-SWEEPER: Cancel any duplicate queued runs while an active runner is in progress.
+  // Skipped for chained fleets (keepQueuedHandoff): their queued run is the
+  // next session waiting for the zero-gap handoff, not a duplicate.
+  if (inProgressRun && queuedRuns.length > 0 && !config.keepQueuedHandoff) {
     for (const q of queuedRuns) {
       console.log(`[${repo}] Cancelling duplicate queued run ${q.id} while run ${inProgressRun.id} is in progress`);
       try {
@@ -395,6 +403,11 @@ async function evaluateRepo(config, headers) {
   // some jobs are already in_progress (GitHub API run status lags when part of
   // the matrix is waiting for concurrency/runner slots). Never cancel that run
   // or dispatch another one — check its jobs first and treat it as active.
+  // ZOMBIE GUARD: with no in-progress run, a queued run should start instantly
+  // (nothing blocks it) — unless the account is out of concurrent runner
+  // slots. A jobless queued run older than 15 min is a zombie that would keep
+  // the fleet dead forever while looking "active"; cancel it and fall through
+  // to the dead-run evaluation so the normal grace/throttle path re-dispatches.
   if (queuedRuns.length > 0) {
     const oldest = queuedRuns[0];
     let hasStartedJobs = false;
@@ -410,10 +423,25 @@ async function evaluateRepo(config, headers) {
     } catch (err) {
       console.warn(`[${repo}] queued-run job check failed: ${err.message}`);
     }
-    state.status = hasStartedJobs ? "in_progress" : oldest.status;
-    state.lastRun = oldest.run_started_at || oldest.created_at;
-    state.lastConclusion = null;
-    return state;
+    const queuedMs = Date.now() - new Date(oldest.created_at).getTime();
+    if (!hasStartedJobs && !inProgressRun && queuedMs > 15 * 60 * 1000) {
+      console.log(`[${repo}] queued run ${oldest.id} jobless for ${fmtDuration(queuedMs)} with no active run — zombie, cancelling`);
+      try {
+        await ghFetch(
+          `https://api.github.com/repos/${config.owner}/${repo}/actions/runs/${oldest.id}/cancel`,
+          headers,
+          { method: "POST" }
+        );
+      } catch (err) {
+        console.error(`[${repo}] failed to cancel zombie queued run ${oldest.id}: ${err.message}`);
+      }
+      // fall through: the completed-run evaluation below now applies
+    } else {
+      state.status = hasStartedJobs ? "in_progress" : oldest.status;
+      state.lastRun = oldest.run_started_at || oldest.created_at;
+      state.lastConclusion = null;
+      return state;
+    }
   }
 
   // 4. LATEST COMPLETED: Evaluate time since last completed run
