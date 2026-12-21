@@ -1,105 +1,75 @@
 {
-  "at": "2026-12-05T07:18:56.671Z",
+  "at": "2026-12-15T19:29:38.665Z",
   "sections": [
-    "supabase",
-    "uploads"
+    "keeper"
   ],
   "nodes": [
     {
       "node_id": "node-1",
-      "hostname": "runnervmadfh8",
-      "instance_label": "47483035366",
+      "hostname": "runnervm97w80",
+      "instance_label": "49586326573",
       "software_version": "dev",
       "status": "online",
-      "current_load": 160,
-      "last_heartbeat": "2026-12-05T07:18:29.083069+00:00",
-      "web_url": "https://closest-achieve-manufacturer-premises.trycloudflare.com",
+      "current_load": 188,
+      "last_heartbeat": "2026-12-15T17:22:59.03965+00:00",
+      "web_url": "https://radiation-hypothesis-constitute-mystery.trycloudflare.com",
       "created_at": "2026-11-01T07:29:25.406345+00:00",
-      "updated_at": "2026-12-05T07:18:29.083069+00:00",
-      "session_deadline": "2026-12-05T10:29:28+00:00"
+      "updated_at": "2026-12-15T17:22:59.03965+00:00",
+      "session_deadline": "2026-12-15T21:29:27+00:00"
     },
     {
       "node_id": "node-2",
-      "hostname": "runnervmadfh8",
-      "instance_label": "47488739613",
+      "hostname": "runnervm97w80",
+      "instance_label": "49541776990",
       "software_version": "dev",
       "status": "online",
-      "current_load": 160,
-      "last_heartbeat": "2026-12-05T07:18:21.956251+00:00",
-      "web_url": "https://several-drives-give-billing.trycloudflare.com",
+      "current_load": 186,
+      "last_heartbeat": "2026-12-15T17:23:11.191375+00:00",
+      "web_url": "https://insight-screw-refugees-hugh.trycloudflare.com",
       "created_at": "2026-11-01T07:29:56.747446+00:00",
-      "updated_at": "2026-12-05T07:18:21.956251+00:00",
-      "session_deadline": "2026-12-05T11:37:51+00:00"
+      "updated_at": "2026-12-15T17:23:11.191375+00:00",
+      "session_deadline": "2026-12-15T17:51:39+00:00"
     },
     {
       "node_id": "node-3",
-      "hostname": "runnervmadfh8",
-      "instance_label": "47487931946",
+      "hostname": "runnervm97w80",
+      "instance_label": "49596579443",
       "software_version": "dev",
       "status": "online",
-      "current_load": 160,
-      "last_heartbeat": "2026-12-05T07:18:36.967768+00:00",
-      "web_url": "https://chairman-creatures-cfr-note.trycloudflare.com",
+      "current_load": 179,
+      "last_heartbeat": "2026-12-15T17:22:59.831177+00:00",
+      "web_url": "",
       "created_at": "2026-11-01T07:29:34.466892+00:00",
-      "updated_at": "2026-12-05T07:18:36.967768+00:00",
-      "session_deadline": "2026-12-05T11:29:36+00:00"
+      "updated_at": "2026-12-15T17:22:59.831177+00:00",
+      "session_deadline": "2026-12-15T22:14:59+00:00"
     },
     {
       "node_id": "node-4",
-      "hostname": "runnervmadfh8",
-      "instance_label": "47486693885",
+      "hostname": "runnervm97w80",
+      "instance_label": "49541785374",
       "software_version": "dev",
       "status": "online",
-      "current_load": 159,
-      "last_heartbeat": "2026-12-05T07:18:31.333916+00:00",
-      "web_url": "https://invision-robots-linked-partial.trycloudflare.com",
+      "current_load": 188,
+      "last_heartbeat": "2026-12-15T17:22:45.056262+00:00",
+      "web_url": "https://compliant-remaining-indicators-stayed.trycloudflare.com",
       "created_at": "2026-11-01T07:29:25.853501+00:00",
-      "updated_at": "2026-12-05T07:18:31.333916+00:00",
-      "session_deadline": "2026-12-05T11:17:01+00:00"
+      "updated_at": "2026-12-15T17:22:45.056262+00:00",
+      "session_deadline": "2026-12-15T17:53:45+00:00"
     },
     {
       "node_id": "node-5",
-      "hostname": "runnervmadfh8",
-      "instance_label": "47487271298",
+      "hostname": "runnervm97w80",
+      "instance_label": "49585826699",
       "software_version": "dev",
       "status": "online",
-      "current_load": 159,
-      "last_heartbeat": "2026-12-05T07:18:32.29543+00:00",
-      "web_url": "https://television-mitsubishi-several-workout.trycloudflare.com",
+      "current_load": 184,
+      "last_heartbeat": "2026-12-15T17:23:08.229793+00:00",
+      "web_url": "",
       "created_at": "2026-11-01T07:29:47.157414+00:00",
-      "updated_at": "2026-12-05T07:18:32.29543+00:00",
-      "session_deadline": "2026-12-05T11:24:02+00:00"
+      "updated_at": "2026-12-15T17:23:08.229793+00:00",
+      "session_deadline": "2026-12-15T21:30:07+00:00"
     }
   ],
-  "uploads": {
-    "okRows": 5,
-    "total": 5,
-    "unreachable": 0
-  },
-  "problems": {
-    "node-4": [
-      "8 zero-byte orphan files (stuck recordings)",
-      "14 persisted errors in 24h",
-      "8 channels status=recording while is_live=false (stuck recordings)"
-    ],
-    "node-5": [
-      "20 zero-byte orphan files (stuck recordings)",
-      "22 persisted errors in 24h",
-      "19 channels status=recording while is_live=false (stuck recordings)"
-    ],
-    "node-3": [
-      "14 zero-byte orphan files (stuck recordings)",
-      "15 channels status=recording while is_live=false (stuck recordings)"
-    ],
-    "node-2": [
-      "12 zero-byte orphan files (stuck recordings)",
-      "40 persisted errors in 24h",
-      "12 channels status=recording while is_live=false (stuck recordings)"
-    ],
-    "node-1": [
-      "6 zero-byte orphan files (stuck recordings)",
-      "51 persisted errors in 24h",
-      "6 channels status=recording while is_live=false (stuck recordings)"
-    ]
-  }
+  "uploads": null,
+  "problems": {}
 }
