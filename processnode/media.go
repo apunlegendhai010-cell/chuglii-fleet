@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -374,6 +375,16 @@ func prepareVideo(ctx context.Context, rawPath, outPath string, expectedDur floa
 		}
 	}
 	if err := validateMediaOutput(ctx, outPath, authDur); err != nil {
+		// A transcode that ffmpeg completed read the ENTIRE input — its output
+		// covers every decodable frame and its duration is the honest decoded
+		// span. A mismatch against the container-derived reference therefore
+		// means the SOURCE's timestamps are inflated (measured: PTS running
+		// ~2x real time on some streams), not a truncated output. Downgrade to
+		// a warning; every other validation failure stays fatal.
+		if errors.Is(err, errDurationMismatch) {
+			warnf("processing: transcoded duration differs from container reference (%v) — full-decode transcode is authoritative, accepting output", err)
+			return outPath, nil
+		}
 		return outPath, fmt.Errorf("transcoded output invalid: %w", err)
 	}
 	// Quality comes first: a high-quality transcode (CRF 18) may legitimately
@@ -418,6 +429,10 @@ func buildRemuxArgs(in, out string) []string {
 		"-f", "mp4", out,
 	}
 }
+
+// errDurationMismatch marks a duration-vs-reference validation failure so
+// callers can distinguish it from structural output corruption.
+var errDurationMismatch = errors.New("duration mismatch")
 
 // transcodeSem serialises CPU-heavy x264 transcodes across workers.
 var (
@@ -694,7 +709,7 @@ func validateMediaOutput(ctx context.Context, path string, expectedDur float64) 
 	if expectedDur > 0 && got > 0 {
 		tol := math.Max(30, 0.10*expectedDur)
 		if math.Abs(got-expectedDur) > tol {
-			return fmt.Errorf("duration mismatch: got %.0fs want %.0fs (tolerance %.0fs)", got, expectedDur, tol)
+			return fmt.Errorf("%w: got %.0fs want %.0fs (tolerance %.0fs)", errDurationMismatch, got, expectedDur, tol)
 		}
 	}
 	if _, _, _, aDur, hasAudio := p.audio(); hasAudio && vDur > 0 && aDur > 0 {

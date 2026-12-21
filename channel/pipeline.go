@@ -1573,6 +1573,15 @@ func (pq *PipelineQueue) enqueueFile(filePath string, alreadyClaimed bool, endRe
 		}
 	}
 	dur, _ := VideoDurationSeconds(filePath)
+	// Timestamp-inflation guard: ffprobe reads the container's PTS-derived
+	// duration, which some source streams inflate ~2x. The file's own
+	// creation→last-write window is the independent wall-clock reference.
+	if wall, ok := fileWallClockSeconds(filePath); ok {
+		if clamped, clampedFlag := clampTimestampInflation(dur, wall, ok); clampedFlag {
+			pq.ch.Warn("pipeline: %s container duration %.0fs exceeds wall-clock window %.0fs — source timestamps inflated; persisting wall-clock duration", base, dur, wall)
+			dur = clamped
+		}
+	}
 	p.Duration = dur // reuse in stageSaveMetadata — skip the second ffprobe
 	func() {
 		defer func() {
