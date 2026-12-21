@@ -5,6 +5,15 @@ run-name: "Chuglii Fleet · ${{ inputs.triggered_by || 'manual' }} · #${{ githu
 # Each service keeps its own reusable workflow jobs (runner OS, timeout, steps),
 # but there is only ONE Actions run, ONE concurrency group and ONE next-session
 # chain for everything.
+#
+# Service selection: pass `services` as a comma-separated subset of
+#   recorders, processors, supabase, scraper   (or "all", the default).
+# Examples:
+#   gh workflow run fleet.yml -f services=recorders          # recorders only
+#   gh workflow run fleet.yml -f services=supabase,scraper   # DB + scraper
+# supabase is a dependency: it auto-runs whenever any other service is
+# selected (recorders/processors/scraper all need the DB live). The
+# self-chain replays the SAME services selection into the next session.
 on:
   workflow_dispatch:
     inputs:
@@ -23,6 +32,11 @@ on:
         required: false
         type: string
         default: ''
+      services:
+        description: 'Comma-separated subset: recorders, processors, supabase, scraper (or "all")'
+        required: false
+        type: string
+        default: 'all'
 
 concurrency:
   group: chuglii-fleet
@@ -33,7 +47,10 @@ permissions:
   actions: write
 
 jobs:
+  # Token families are matched with singular needles so "recorders" and
+  # "recorder" both match, and an empty value behaves like "all".
   recorders:
+    if: ${{ inputs.services == '' || inputs.services == 'all' || contains(inputs.services, 'recorder') }}
     uses: ./.github/workflows/secure-rdp.yml
     with:
       triggered_by: ${{ inputs.triggered_by || '' }}
@@ -41,19 +58,24 @@ jobs:
     secrets: inherit
 
   processors:
+    if: ${{ inputs.services == '' || inputs.services == 'all' || contains(inputs.services, 'processor') }}
     uses: ./.github/workflows/processor.yml
     with:
       triggered_by: ${{ inputs.triggered_by || '' }}
       nodes: ${{ inputs.processor_nodes || '' }}
     secrets: inherit
 
+  # Dependency rule: any selected service needs the DB, so supabase runs
+  # unless the caller explicitly excluded everything that needs it.
   supabase:
+    if: ${{ inputs.services == '' || inputs.services == 'all' || contains(inputs.services, 'supabase') || contains(inputs.services, 'recorder') || contains(inputs.services, 'processor') || contains(inputs.services, 'scraper') }}
     uses: ./.github/workflows/supabase-host.yml
     with:
       triggered_by: ${{ inputs.triggered_by || '' }}
     secrets: inherit
 
   scraper:
+    if: ${{ inputs.services == '' || inputs.services == 'all' || contains(inputs.services, 'scraper') }}
     uses: ./.github/workflows/scrapers-auto-sync.yml
     with:
       triggered_by: ${{ inputs.triggered_by || 'manual' }}
@@ -71,8 +93,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Replay the SAME service selection into the next chained session
+          # so a one-off "recorders only" run doesn't silently widen back to
+          # the full fleet (and vice versa).
+          SERVICES="${{ inputs.services || 'all' }}"
           for attempt in 1 2 3; do
-            if gh workflow run fleet.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}" -f triggered_by=self-chain; then
+            if gh workflow run fleet.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}" -f triggered_by=self-chain -f services="$SERVICES"; then
               echo "Next fleet session queued"
               exit 0
             fi
